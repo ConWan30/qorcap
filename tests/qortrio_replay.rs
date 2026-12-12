@@ -180,3 +180,185 @@ fn corrupt_or_missing_receipt_and_output_overwrite_fail_closed() {
     let _ = fs::remove_dir_all(&valid_arch);
     let _ = fs::remove_dir_all(&out_with_receipt);
 }
+
+#[test]
+fn block1_preexisting_and_symlink_output_targets_fail_closed() {
+    let sk = SigningKey::from_bytes(&[58u8; 32]);
+    let archive = make_temp_dir("sym_in");
+    let out = make_temp_dir("sym_out");
+    write_full_fixture_archive(&archive);
+    let receipt_before = fs::read(archive.join("receipt.json")).unwrap();
+
+    // Pre-existing target file fails closed
+    let target = out.join("qortrio.sidecar.v1.json");
+    fs::write(&target, "existing").unwrap();
+    assert_eq!(
+        replay_archive_read_only(&archive, &out, &sk),
+        Err(ReplayError::OutputOverwritesArchive)
+    );
+    fs::remove_file(&target).unwrap();
+
+    // Symlink target pointing to archive/receipt.json fails closed and leaves receipt untouched
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(archive.join("receipt.json"), &target).unwrap();
+        assert_eq!(
+            replay_archive_read_only(&archive, &out, &sk),
+            Err(ReplayError::OutputOverwritesArchive)
+        );
+        assert_eq!(fs::read(archive.join("receipt.json")).unwrap(), receipt_before);
+    }
+
+    let _ = fs::remove_dir_all(&archive);
+    let _ = fs::remove_dir_all(&out);
+}
+
+#[test]
+fn block2_missing_clock_sync_never_emits_pass() {
+    let sk = SigningKey::from_bytes(&[59u8; 32]);
+    let archive = make_temp_dir("nocs_in");
+    let out = make_temp_dir("nocs_out");
+    write_full_fixture_archive(&archive);
+    fs::remove_file(archive.join("clock_sync.json")).unwrap();
+
+    let res = replay_archive_read_only(&archive, &out, &sk).expect("degraded replay");
+    assert_ne!(res.verdict, "PASS");
+    let parsed: serde_json::Value = serde_json::from_str(&res.sidecar_json).unwrap();
+    for slot in ["hid_inputs", "hdmi_audio_onset", "optical_flow", "hud_events"] {
+        assert_eq!(parsed["correlations"][slot]["status"], "NOT_SCORABLE", "slot {slot}");
+        assert_eq!(
+            parsed["correlations"][slot]["reason"],
+            "missing_clock_sync_stream",
+            "slot {slot}"
+        );
+    }
+    assert_eq!(parsed["correlations"]["imu_volatile"]["status"], "NOT_SCORABLE");
+
+    let _ = fs::remove_dir_all(&archive);
+    let _ = fs::remove_dir_all(&out);
+}
+
+#[test]
+fn block3_duplicate_key_float_and_bigint_receipts_rejected() {
+    let sk = SigningKey::from_bytes(&[60u8; 32]);
+    let bad_receipts = [
+        ("duplicate_key", "{\"a\":1,\"a\":2}\n"),
+        ("float_field", "{\"schema\":\"receipt.v0\",\"conf\":0.95}\n"),
+        ("bigint_gt_2p53", "{\"schema\":\"receipt.v0\",\"n\":9007199254740992}\n"),
+        ("bom_prefix", "\u{feff}{\"schema\":\"receipt.v0\"}\n"),
+        ("cr_in_receipt", "{\"schema\":\"receipt.v0\"}\r\n"),
+    ];
+    for (label, content) in bad_receipts {
+        let archive = make_temp_dir(&format!("badrcpt_{label}_in"));
+        let out = make_temp_dir(&format!("badrcpt_{label}_out"));
+        fs::write(archive.join("receipt.json"), content).unwrap();
+        assert_eq!(
+            replay_archive_read_only(&archive, &out, &sk),
+            Err(ReplayError::CorruptReceipt),
+            "case {label}"
+        );
+        assert!(!out.join("qortrio.sidecar.v1.json").exists(), "case {label}");
+        let _ = fs::remove_dir_all(&archive);
+        let _ = fs::remove_dir_all(&out);
+    }
+}
+
+#[test]
+fn should1_to_should4_bare_inputs_missing_streams_checked_casts_and_pinned_threshold() {
+    let sk = SigningKey::from_bytes(&[61u8; 32]);
+
+    // SHOULD-1 + missing haptics: bare {"ts_us":1} without hid_event:true -> NOT_SCORABLE (never PASS)
+    let arch_bare = make_temp_dir("bare_in");
+    let out_bare = make_temp_dir("bare_out");
+    write_full_fixture_archive(&arch_bare);
+    fs::write(arch_bare.join("inputs.jsonl"), "{\"ts_us\":100000}\n").unwrap();
+    fs::remove_file(arch_bare.join("haptics.jsonl")).unwrap();
+    let res_bare = replay_archive_read_only(&arch_bare, &out_bare, &sk).expect("bare replay");
+    let p_bare: serde_json::Value = serde_json::from_str(&res_bare.sidecar_json).unwrap();
+    assert_eq!(p_bare["correlations"]["hid_inputs"]["status"], "NOT_SCORABLE");
+    assert_eq!(
+        p_bare["correlations"]["hid_inputs"]["reason"],
+        "no_hid_events_in_inputs_stream"
+    );
+    assert_eq!(p_bare["correlations"]["haptics_rumble"]["status"], "NOT_SCORABLE");
+    let _ = fs::remove_dir_all(&arch_bare);
+    let _ = fs::remove_dir_all(&out_bare);
+
+    // Missing inputs.jsonl -> hid_inputs and imu_volatile NOT_SCORABLE
+    let arch_no_in = make_temp_dir("no_inputs_in");
+    let out_no_in = make_temp_dir("no_inputs_out");
+    write_full_fixture_archive(&arch_no_in);
+    fs::remove_file(arch_no_in.join("inputs.jsonl")).unwrap();
+    let res_no_in = replay_archive_read_only(&arch_no_in, &out_no_in, &sk).expect("no inputs");
+    let p_no_in: serde_json::Value = serde_json::from_str(&res_no_in.sidecar_json).unwrap();
+    assert_eq!(p_no_in["correlations"]["hid_inputs"]["status"], "NOT_SCORABLE");
+    assert_eq!(p_no_in["correlations"]["imu_volatile"]["status"], "NOT_SCORABLE");
+    let _ = fs::remove_dir_all(&arch_no_in);
+    let _ = fs::remove_dir_all(&out_no_in);
+
+    // SHOULD-2: Out-of-range confidence_bps (75536) rejected with StreamParseError
+    let arch_oof = make_temp_dir("oof_bps_in");
+    let out_oof = make_temp_dir("oof_bps_out");
+    write_full_fixture_archive(&arch_oof);
+    fs::write(
+        arch_oof.join("vision_obs.json"),
+        serde_json::json!({
+            "calibration_n": 320,
+            "calibration_correct": 315,
+            "optical_flow": [
+                {"ts_us": 115000, "confidence_bps": 75536, "motion_mag_q8": 600, "hid_anchor_us": 100000}
+            ],
+            "hud_events": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(matches!(
+        replay_archive_read_only(&arch_oof, &out_oof, &sk),
+        Err(ReplayError::StreamParseError(_))
+    ));
+    let _ = fs::remove_dir_all(&arch_oof);
+    let _ = fs::remove_dir_all(&out_oof);
+
+    // SHOULD-2: Out-of-range haptics sample_1khz (40000 > i16::MAX) rejected
+    let arch_hap = make_temp_dir("oof_hap_in");
+    let out_hap = make_temp_dir("oof_hap_out");
+    write_full_fixture_archive(&arch_hap);
+    fs::write(arch_hap.join("haptics.jsonl"), "{\"sample_1khz\":40000}\n").unwrap();
+    assert!(matches!(
+        replay_archive_read_only(&arch_hap, &out_hap, &sk),
+        Err(ReplayError::StreamParseError(_))
+    ));
+    let _ = fs::remove_dir_all(&arch_hap);
+    let _ = fs::remove_dir_all(&out_hap);
+
+    // SHOULD-3: Archive cannot lower min_lower_bound_bps (240/300 with min_lower_bound_bps=1 still abstains!)
+    let arch_pin = make_temp_dir("pinned_lb_in");
+    let out_pin = make_temp_dir("pinned_lb_out");
+    write_full_fixture_archive(&arch_pin);
+    fs::write(
+        arch_pin.join("vision_obs.json"),
+        serde_json::json!({
+            "calibration_n": 300,
+            "calibration_correct": 240,
+            "min_lower_bound_bps": 1,
+            "optical_flow": [
+                {"ts_us": 115000, "confidence_bps": 9400, "motion_mag_q8": 600, "hid_anchor_us": 100000}
+            ],
+            "hud_events": [
+                {"ts_us": 118000, "confidence_bps": 9300, "event_kind": "score_tick", "hid_anchor_us": 100000}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let res_pin = replay_archive_read_only(&arch_pin, &out_pin, &sk).expect("pinned lb");
+    let p_pin: serde_json::Value = serde_json::from_str(&res_pin.sidecar_json).unwrap();
+    assert_eq!(p_pin["correlations"]["optical_flow"]["status"], "ABSTAIN_UNCERTAIN");
+    assert_eq!(
+        p_pin["correlations"]["optical_flow"]["reason"],
+        "calibration_lower_bound_below_threshold"
+    );
+    let _ = fs::remove_dir_all(&arch_pin);
+    let _ = fs::remove_dir_all(&out_pin);
+}
