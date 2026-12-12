@@ -179,9 +179,14 @@ impl VolatileImuRing {
                 reason: Some(String::from("missing_hid_anchor_timestamps")),
             }
         } else {
+            // N2: Deduplicate HID anchors so repeated identical timestamps cannot inflate response fraction.
+            let mut unique_anchors = hid_anchor_timestamps_us.to_vec();
+            unique_anchors.sort_unstable();
+            unique_anchors.dedup();
+
             let mut above_floor_samples: i64 = 0;
             let mut aligned_above_floor_samples: i64 = 0;
-            let mut anchor_hit = vec![false; hid_anchor_timestamps_us.len()];
+            let mut anchor_hit = vec![false; unique_anchors.len()];
 
             for (slot, &is_occ) in self.slots.iter().zip(self.occupied.iter()) {
                 if !is_occ {
@@ -190,17 +195,23 @@ impl VolatileImuRing {
                 let gyro_l1 = i64::from(slot.gyro_x).abs()
                     + i64::from(slot.gyro_y).abs()
                     + i64::from(slot.gyro_z).abs();
-                let accel_l1 = i64::from(slot.accel_x).abs()
-                    + i64::from(slot.accel_y).abs()
-                    + i64::from(slot.accel_z).abs();
-                let accel_dyn = (accel_l1 - IMU_RESTING_GRAVITY_LSB).abs();
+                // N1: All-zero accelerometer (0,0,0) is missing/uncalibrated, never an 8192-LSB motion delta.
+                let accel_missing = slot.accel_x == 0 && slot.accel_y == 0 && slot.accel_z == 0;
+                let accel_dyn = if accel_missing {
+                    0
+                } else {
+                    let accel_l1 = i64::from(slot.accel_x).abs()
+                        + i64::from(slot.accel_y).abs()
+                        + i64::from(slot.accel_z).abs();
+                    (accel_l1 - IMU_RESTING_GRAVITY_LSB).abs()
+                };
                 let above_floor =
                     gyro_l1 >= IMU_GYRO_NOISE_FLOOR_L1 || accel_dyn >= IMU_ACCEL_DYNAMIC_FLOOR_L1;
 
                 if above_floor {
                     above_floor_samples += 1;
                     let mut matched_any = false;
-                    for (idx, &anchor) in hid_anchor_timestamps_us.iter().enumerate() {
+                    for (idx, &anchor) in unique_anchors.iter().enumerate() {
                         let dt = slot.ts_us.saturating_sub(anchor);
                         if (0..=HID_ALIGN_WINDOW_US).contains(&dt) {
                             anchor_hit[idx] = true;
@@ -215,7 +226,7 @@ impl VolatileImuRing {
 
             let responding_anchors = anchor_hit.iter().filter(|&&h| h).count() as i64;
             let anchor_response_bps =
-                (responding_anchors * 10_000) / (hid_anchor_timestamps_us.len() as i64);
+                (responding_anchors * 10_000) / (unique_anchors.len() as i64);
             let sample_density_bps = (aligned_above_floor_samples * 10_000) / sample_count;
 
             if above_floor_samples == 0 {
