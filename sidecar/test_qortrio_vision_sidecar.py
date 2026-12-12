@@ -17,6 +17,7 @@ from qortrio_vision_sidecar import (  # noqa: E402
     ModelSpec,
     VisionSidecarBridge,
     compute_dis_optical_flow_q8,
+    compute_dis_optical_flow_with_backend,
     validate_model_spec,
 )
 
@@ -55,8 +56,14 @@ class TestQorTrioVisionSidecar(unittest.TestCase):
         validate_model_spec(ocr)
 
         forbidden_cases = [
-            ModelSpec(name="d-fine-s-coco", license_id="Apache-2.0", dataset="objects365"),
+            ModelSpec(name="d-fine-s-coco", license_id="Apache-2.0", dataset="Objects 365"),
+            ModelSpec(name="d-fine-s-coco", license_id="Apache-2.0", dataset="objects-365"),
+            ModelSpec(name="d-fine-s-coco", license_id="Apache-2.0", dataset="obj365"),
+            ModelSpec(name="d-fine-s-coco", license_id="Apache-2.0", dataset="coco\u200b"),
+            ModelSpec(name="d-fine-s-coco", license_id="Apache-2.0", dataset="c\u043eco"),
+            ModelSpec(name="d-fine-n-coco", license_id="Apache-2.0", package="ultra lytics"),
             ModelSpec(name="d-fine-n-coco", license_id="Apache-2.0", package="ultralytics"),
+            ModelSpec(name="d-fine-n-coco", license_id="Apache-2.0", package="torch"),
             ModelSpec(name="d-fine-s-objects365", license_id="Apache-2.0", dataset="objects365"),
             ModelSpec(name="yolov8n", license_id="AGPL-3.0", package="ultralytics"),
             ModelSpec(name="dinov3-small", license_id="Apache-2.0", dataset="lvd"),
@@ -64,7 +71,7 @@ class TestQorTrioVisionSidecar(unittest.TestCase):
             ModelSpec(name="unknown-model", license_id="Apache-2.0", dataset="coco"),
         ]
         for bad in forbidden_cases:
-            with self.subTest(bad=bad.name):
+            with self.subTest(bad=bad):
                 with self.assertRaises(LicensePolicyError):
                     validate_model_spec(bad)
 
@@ -72,8 +79,39 @@ class TestQorTrioVisionSidecar(unittest.TestCase):
         f0 = _synthetic_frame(0)
         f1 = _synthetic_frame(0)
         f2 = _synthetic_frame(4)
+        mag_static, backend_static = compute_dis_optical_flow_with_backend(f0, f1)
+        mag_moving, backend_moving = compute_dis_optical_flow_with_backend(f0, f2)
+        self.assertEqual(mag_static, 0)
+        self.assertGreater(mag_moving, 0)
+        self.assertIn(backend_static, ("opencv_dis_cpu", "pure_python_l1_fallback"))
+        self.assertEqual(backend_static, backend_moving)
         self.assertEqual(compute_dis_optical_flow_q8(f0, f1), 0)
-        self.assertGreater(compute_dis_optical_flow_q8(f0, f2), 0)
+
+    def test_bridge_rejects_always_open_recrop_gate_and_reports_backend(self) -> None:
+        det, rec, ocr = self._valid_specs()
+        runner = _StubOnnxRunner(events=[], recrop_bps=9_000)
+        with self.assertRaises(ValueError):
+            VisionSidecarBridge(
+                detector_spec=det,
+                recrop_spec=rec,
+                ocr_spec=ocr,
+                runner=runner,
+                recrop_lower_bps=0,
+            )
+        bridge = VisionSidecarBridge(
+            detector_spec=det,
+            recrop_spec=rec,
+            ocr_spec=ocr,
+            runner=runner,
+        )
+        out = bridge.process_frame_pair(
+            prev_gray=_synthetic_frame(0),
+            curr_gray=_synthetic_frame(4),
+            ts_us=100_000,
+            hid_anchor_us=90_000,
+        )
+        self.assertIn(out["flow_backend"], ("opencv_dis_cpu", "pure_python_l1_fallback"))
+        self.assertEqual(out["optical_flow"][0]["flow_backend"], out["flow_backend"])
 
     def test_pass2_recrop_and_abstain_queue_jsonl_isolation(self) -> None:
         det, rec, ocr = self._valid_specs()

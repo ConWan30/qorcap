@@ -12,6 +12,16 @@ use super::sidecar_emitter::{CorrelationMetric, CorrelationStatus};
 pub const MAX_RING_BUFFER_MS: u32 = 3_000;
 pub const DEFAULT_RING_BUFFER_MS: u32 = 3_000;
 pub const HID_ALIGN_WINDOW_US: i64 = 150_000;
+/// Explicit integer resting-noise floors (BLOCK-1):
+/// ±1 LSB resting gyro noise (L1 <= 3) and resting 1g gravity (8192 ± 1 LSB) must never count as motion.
+pub const IMU_GYRO_NOISE_FLOOR_L1: i64 = 30;
+pub const IMU_RESTING_GRAVITY_LSB: i64 = 8_192;
+pub const IMU_ACCEL_DYNAMIC_FLOOR_L1: i64 = 500;
+/// Minimum fraction of HID anchors with aligned above-floor response (50% = 5000 bps).
+pub const MIN_ANCHOR_RESPONSE_BPS: i64 = 5_000;
+/// Minimum fraction of ring samples that are aligned above-floor responses (5% = 500 bps)
+/// so a 1/3000 outlier sample cannot pass.
+pub const MIN_ALIGNED_SAMPLE_RATIO_BPS: i64 = 500;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ImuSample {
@@ -169,8 +179,9 @@ impl VolatileImuRing {
                 reason: Some(String::from("missing_hid_anchor_timestamps")),
             }
         } else {
-            let mut active_samples: i64 = 0;
-            let mut aligned_active_samples: i64 = 0;
+            let mut above_floor_samples: i64 = 0;
+            let mut aligned_above_floor_samples: i64 = 0;
+            let mut anchor_hit = vec![false; hid_anchor_timestamps_us.len()];
 
             for (slot, &is_occ) in self.slots.iter().zip(self.occupied.iter()) {
                 if !is_occ {
@@ -182,27 +193,40 @@ impl VolatileImuRing {
                 let accel_l1 = i64::from(slot.accel_x).abs()
                     + i64::from(slot.accel_y).abs()
                     + i64::from(slot.accel_z).abs();
-                if gyro_l1 > 0 || accel_l1 > 0 {
-                    active_samples += 1;
-                    let is_aligned = hid_anchor_timestamps_us.iter().any(|&anchor| {
+                let accel_dyn = (accel_l1 - IMU_RESTING_GRAVITY_LSB).abs();
+                let above_floor =
+                    gyro_l1 >= IMU_GYRO_NOISE_FLOOR_L1 || accel_dyn >= IMU_ACCEL_DYNAMIC_FLOOR_L1;
+
+                if above_floor {
+                    above_floor_samples += 1;
+                    let mut matched_any = false;
+                    for (idx, &anchor) in hid_anchor_timestamps_us.iter().enumerate() {
                         let dt = slot.ts_us.saturating_sub(anchor);
-                        (0..=HID_ALIGN_WINDOW_US).contains(&dt)
-                    });
-                    if is_aligned {
-                        aligned_active_samples += 1;
+                        if (0..=HID_ALIGN_WINDOW_US).contains(&dt) {
+                            anchor_hit[idx] = true;
+                            matched_any = true;
+                        }
+                    }
+                    if matched_any {
+                        aligned_above_floor_samples += 1;
                     }
                 }
             }
 
-            if active_samples == 0 {
+            let responding_anchors = anchor_hit.iter().filter(|&&h| h).count() as i64;
+            let anchor_response_bps =
+                (responding_anchors * 10_000) / (hid_anchor_timestamps_us.len() as i64);
+            let sample_density_bps = (aligned_above_floor_samples * 10_000) / sample_count;
+
+            if above_floor_samples == 0 {
                 CorrelationMetric {
                     status: CorrelationStatus::AbstainUncertain,
                     confidence_bps: 0,
                     sample_count,
                     offset_us,
-                    reason: Some(String::from("flatline_zero_imu_energy")),
+                    reason: Some(String::from("imu_below_noise_floor")),
                 }
-            } else if aligned_active_samples == 0 {
+            } else if aligned_above_floor_samples == 0 {
                 CorrelationMetric {
                     status: CorrelationStatus::AbstainUncertain,
                     confidence_bps: 0,
@@ -210,12 +234,28 @@ impl VolatileImuRing {
                     offset_us,
                     reason: Some(String::from("no_hid_aligned_imu_activity")),
                 }
+            } else if anchor_response_bps < MIN_ANCHOR_RESPONSE_BPS {
+                CorrelationMetric {
+                    status: CorrelationStatus::AbstainUncertain,
+                    confidence_bps: anchor_response_bps.clamp(0, 10_000),
+                    sample_count,
+                    offset_us,
+                    reason: Some(String::from("insufficient_hid_anchor_response_rate")),
+                }
+            } else if sample_density_bps < MIN_ALIGNED_SAMPLE_RATIO_BPS {
+                CorrelationMetric {
+                    status: CorrelationStatus::AbstainUncertain,
+                    confidence_bps: sample_density_bps.clamp(0, 10_000),
+                    sample_count,
+                    offset_us,
+                    reason: Some(String::from("insufficient_imu_response_density")),
+                }
             } else {
-                let bps = ((aligned_active_samples * 10_000) / active_samples).clamp(0, 10_000);
+                let bps = anchor_response_bps.min(10_000);
                 CorrelationMetric {
                     status: CorrelationStatus::Pass,
                     confidence_bps: bps,
-                    sample_count,
+                    sample_count: aligned_above_floor_samples,
                     offset_us,
                     reason: None,
                 }

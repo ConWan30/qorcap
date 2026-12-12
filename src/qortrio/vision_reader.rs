@@ -7,6 +7,8 @@ use super::volatile_imu::HID_ALIGN_WINDOW_US;
 
 pub const MIN_CALIBRATION_SAMPLES: u32 = 300;
 pub const MAX_BPS: u16 = 10_000;
+/// Maximum allowed caller-configured HID lag window (500 ms = 500_000 us, SHOULD-1).
+pub const MAX_ALLOWED_HID_LAG_US: i64 = 500_000;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OpticalFlowObs {
@@ -81,10 +83,9 @@ fn isqrt_u128(n: u128) -> u128 {
     x0
 }
 
-/// Deterministic float-free conservative 95% lower confidence bound in basis points (`0..=10000`).
-/// Uses integer Wilson 95% lower bound (`z = 1.96`, `z^2 = 3.8416`) minus a `0.5 / n`
-/// continuity correction, which is strictly conservative relative to exact Clopper-Pearson
-/// for all `n >= 300`.
+/// Deterministic float-free conservative 95% continuity-corrected Wilson lower bound
+/// in basis points (`0..=10000`, `z = 1.96`, `-0.5/n` continuity correction) (SHOULD-3).
+/// Strictly conservative without claiming exact Clopper-Pearson beta-quantile inversion.
 pub fn conservative_lower_bound_bps(n: u32, correct: u32) -> u16 {
     if n == 0 || correct == 0 || correct > n {
         return 0;
@@ -123,11 +124,27 @@ pub fn conservative_lower_bound_bps(n: u32, correct: u32) -> u16 {
     lb as u16
 }
 
+fn validate_conformal_config(config: &ConformalConfig) -> Result<(), &'static str> {
+    if config.accept_threshold_bps == 0
+        || config.accept_threshold_bps > MAX_BPS
+        || config.recrop_lower_bps == 0
+        || config.recrop_lower_bps > config.accept_threshold_bps
+        || config.max_hid_lag_us <= 0
+        || config.max_hid_lag_us > MAX_ALLOWED_HID_LAG_US
+    {
+        return Err("invalid_conformal_config");
+    }
+    Ok(())
+}
+
 fn check_calibration_gate(cal: &CalibrationGate) -> Result<u16, &'static str> {
     if cal.calibration_n < MIN_CALIBRATION_SAMPLES {
         return Err("insufficient_calibration_samples");
     }
-    if cal.calibration_correct > cal.calibration_n || cal.min_lower_bound_bps > MAX_BPS {
+    if cal.calibration_correct > cal.calibration_n
+        || cal.min_lower_bound_bps == 0
+        || cal.min_lower_bound_bps > MAX_BPS
+    {
         return Err("invalid_calibration_parameters");
     }
     let lb = conservative_lower_bound_bps(cal.calibration_n, cal.calibration_correct);
@@ -255,8 +272,8 @@ pub fn evaluate_vision_observations(
     config: &ConformalConfig,
     cal: &CalibrationGate,
 ) -> VisionEvaluation {
-    let cal_result = check_calibration_gate(cal);
-    let cal_lb = cal_result.unwrap_or(0);
+    let gate_result = validate_conformal_config(config).and_then(|()| check_calibration_gate(cal));
+    let cal_lb = gate_result.unwrap_or(0);
     let mut active_learning_queue = Vec::new();
 
     let mut flow_acc = 0usize;
@@ -336,7 +353,7 @@ pub fn evaluate_vision_observations(
         flow_bps_sum,
         flow_lag_sum,
         "no_optical_flow_observations",
-        cal_result,
+        gate_result,
     );
     let hud_events = finalize_stream_metric(
         hud_obs.len(),
@@ -345,7 +362,7 @@ pub fn evaluate_vision_observations(
         hud_bps_sum,
         hud_lag_sum,
         "no_hud_event_observations",
-        cal_result,
+        gate_result,
     );
 
     VisionEvaluation {

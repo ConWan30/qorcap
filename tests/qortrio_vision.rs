@@ -203,3 +203,109 @@ fn full_six_correlation_sidecar_v1_emission_and_verification() {
         assert_eq!(parsed["correlations"][k]["status"], "PASS", "slot {k}");
     }
 }
+
+#[test]
+fn should1_and_should2_caller_thresholds_mixed_unaligned_missing_anchor_and_invalid_bps() {
+    let valid_cal = CalibrationGate {
+        calibration_n: 300,
+        calibration_correct: 296,
+        min_lower_bound_bps: 9_000,
+    };
+    let good_obs = HudEventObs {
+        ts_us: 120_000,
+        confidence_bps: 9_200,
+        pass2_recrop_bps: None,
+        event_kind: String::from("hitmarker"),
+        hid_anchor_us: Some(100_000),
+    };
+
+    // SHOULD-1: Invalid caller thresholds fail closed
+    let bad_configs = [
+        ConformalConfig { accept_threshold_bps: 0, recrop_lower_bps: 0, max_hid_lag_us: 150_000 },
+        ConformalConfig { accept_threshold_bps: 8_500, recrop_lower_bps: 0, max_hid_lag_us: 150_000 },
+        ConformalConfig { accept_threshold_bps: 8_500, recrop_lower_bps: 6_500, max_hid_lag_us: 1_000_000 },
+    ];
+    for cfg in bad_configs {
+        let ev = evaluate_vision_observations(&[], std::slice::from_ref(&good_obs), &cfg, &valid_cal);
+        assert_eq!(ev.hud_events.status, CorrelationStatus::AbstainUncertain);
+        assert_eq!(ev.hud_events.reason.as_deref(), Some("invalid_conformal_config"));
+    }
+
+    let zero_lb_cal = CalibrationGate {
+        calibration_n: 300,
+        calibration_correct: 296,
+        min_lower_bound_bps: 0,
+    };
+    let ev_zlb = evaluate_vision_observations(
+        &[],
+        std::slice::from_ref(&good_obs),
+        &ConformalConfig::default(),
+        &zero_lb_cal,
+    );
+    assert_eq!(ev_zlb.hud_events.status, CorrelationStatus::AbstainUncertain);
+    assert_eq!(
+        ev_zlb.hud_events.reason.as_deref(),
+        Some("invalid_calibration_parameters")
+    );
+
+    // SHOULD-2: Mixed accepted + uncertain -> ABSTAIN_UNCERTAIN (never PASS)
+    let low_obs = HudEventObs {
+        ts_us: 130_000,
+        confidence_bps: 4_000,
+        pass2_recrop_bps: None,
+        event_kind: String::from("killfeed"),
+        hid_anchor_us: Some(100_000),
+    };
+    let ev_mixed = evaluate_vision_observations(
+        &[],
+        &[good_obs.clone(), low_obs],
+        &ConformalConfig::default(),
+        &valid_cal,
+    );
+    assert_eq!(ev_mixed.hud_events.status, CorrelationStatus::AbstainUncertain);
+    assert_eq!(ev_mixed.active_learning_queue.len(), 1);
+    assert_eq!(ev_mixed.active_learning_queue[0].reason, "below_conformal_threshold");
+
+    // SHOULD-2: Unaligned, missing anchor, and invalid bps (> 10000)
+    let unaligned = HudEventObs {
+        ts_us: 400_000,
+        confidence_bps: 9_500,
+        pass2_recrop_bps: None,
+        event_kind: String::from("score"),
+        hid_anchor_us: Some(100_000),
+    };
+    let missing_anchor = HudEventObs {
+        ts_us: 120_000,
+        confidence_bps: 9_500,
+        pass2_recrop_bps: None,
+        event_kind: String::from("score"),
+        hid_anchor_us: None,
+    };
+    let invalid_bps = HudEventObs {
+        ts_us: 120_000,
+        confidence_bps: 10_001,
+        pass2_recrop_bps: None,
+        event_kind: String::from("score"),
+        hid_anchor_us: Some(100_000),
+    };
+    let ev_edge = evaluate_vision_observations(
+        &[],
+        &[unaligned, missing_anchor, invalid_bps],
+        &ConformalConfig::default(),
+        &valid_cal,
+    );
+    assert_eq!(ev_edge.hud_events.status, CorrelationStatus::AbstainUncertain);
+    let reasons: Vec<&str> = ev_edge
+        .active_learning_queue
+        .iter()
+        .map(|e| e.reason.as_str())
+        .collect();
+    assert_eq!(
+        reasons,
+        vec![
+            "unaligned_vision_event",
+            "missing_hid_anchor",
+            "invalid_confidence_bps",
+        ]
+    );
+}

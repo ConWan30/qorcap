@@ -177,7 +177,7 @@ fn volatile_imu_ring_capacity_timestamp_eviction_hid_gating_and_drop_wipe() {
     let mut unaligned_ring = VolatileImuRing::new(3_000).unwrap();
     unaligned_ring.push(ImuSample {
         ts_us: 500_000,
-        gyro_x: 25,
+        gyro_x: 50,
         ..ImuSample::default()
     });
     let unaligned_tok = unaligned_ring.finalize_and_zeroize(&[100_000], 10);
@@ -190,11 +190,69 @@ fn volatile_imu_ring_capacity_timestamp_eviction_hid_gating_and_drop_wipe() {
         Some("no_hid_aligned_imu_activity")
     );
 
-    // Aligned IMU inside 0..=150_000 us window -> PASS + zeroized
+    // BLOCK-1: Resting ±1 LSB noise + 1 HID anchor -> ABSTAIN_UNCERTAIN (never PASS)
+    let mut resting_ring = VolatileImuRing::new(3_000).unwrap();
+    for i in 0..20i64 {
+        resting_ring.push(ImuSample {
+            ts_us: 100_000 + i * 1_000,
+            gyro_x: 1,
+            gyro_y: -1,
+            gyro_z: 1,
+            accel_x: 0,
+            accel_y: 0,
+            accel_z: 8192,
+        });
+    }
+    let resting_tok = resting_ring.finalize_and_zeroize(&[100_000], 5);
+    assert_eq!(resting_tok.metric().status, CorrelationStatus::AbstainUncertain);
+    assert_eq!(
+        resting_tok.metric().reason.as_deref(),
+        Some("imu_below_noise_floor")
+    );
+
+    // BLOCK-1: 1/3000 aligned outlier sample -> ABSTAIN_UNCERTAIN (never PASS)
+    let mut outlier_ring = VolatileImuRing::new(3_000).unwrap();
+    for i in 0..2_999i64 {
+        outlier_ring.push(ImuSample {
+            ts_us: 100_000 + i * 1_000,
+            gyro_x: 1,
+            accel_z: 8192,
+            ..ImuSample::default()
+        });
+    }
+    outlier_ring.push(ImuSample {
+        ts_us: 105_000,
+        gyro_x: 120,
+        accel_z: 8192,
+        ..ImuSample::default()
+    });
+    let outlier_tok = outlier_ring.finalize_and_zeroize(&[100_000], 5);
+    assert_eq!(outlier_tok.metric().status, CorrelationStatus::AbstainUncertain);
+    assert_eq!(
+        outlier_tok.metric().reason.as_deref(),
+        Some("insufficient_imu_response_density")
+    );
+
+    // BLOCK-1: Low HID anchor response rate (1 of 3 anchors responds) -> ABSTAIN_UNCERTAIN
+    let mut low_rate_ring = VolatileImuRing::new(3_000).unwrap();
+    low_rate_ring.push(ImuSample {
+        ts_us: 105_000,
+        gyro_x: 80,
+        accel_z: 8192,
+        ..ImuSample::default()
+    });
+    let low_rate_tok = low_rate_ring.finalize_and_zeroize(&[100_000, 400_000, 700_000], 5);
+    assert_eq!(low_rate_tok.metric().status, CorrelationStatus::AbstainUncertain);
+    assert_eq!(
+        low_rate_tok.metric().reason.as_deref(),
+        Some("insufficient_hid_anchor_response_rate")
+    );
+
+    // Aligned above-floor IMU inside 0..=150_000 us window -> PASS + zeroized
     let mut ok_ring = VolatileImuRing::new(3_000).unwrap();
     ok_ring.push(ImuSample {
         ts_us: 120_000,
-        gyro_x: 15,
+        gyro_x: 60,
         accel_z: 8192,
         ..ImuSample::default()
     });
@@ -251,6 +309,40 @@ fn audio_onset_hid_alignment_and_exact_25hz_haptic_cutoff() {
         CorrelationStatus::AbstainUncertain
     );
 
+    // BLOCK-1: ±1 LSB audio noise (threshold below noise floor) -> ABSTAIN_UNCERTAIN (never PASS)
+    let mut noisy_pcm = vec![0i16; 48 * 2 * 5];
+    noisy_pcm.extend(vec![1i16; 48 * 2 * 5]);
+    let below_floor =
+        analyze_audio_haptics(&noisy_pcm, 2, 1, 100_000, &[100_000], &above_25hz, 500, 25);
+    assert_eq!(
+        below_floor.hdmi_audio_onset.status,
+        CorrelationStatus::AbstainUncertain
+    );
+    assert_eq!(
+        below_floor.hdmi_audio_onset.reason.as_deref(),
+        Some("audio_threshold_below_noise_floor")
+    );
+
+    // BLOCK-1: Low HID anchor response rate (1 of 3 anchors has onset) -> ABSTAIN_UNCERTAIN
+    let low_audio_rate = analyze_audio_haptics(
+        &pcm,
+        2,
+        5_000,
+        100_000,
+        &[100_000, 400_000, 700_000],
+        &above_25hz,
+        500,
+        25,
+    );
+    assert_eq!(
+        low_audio_rate.hdmi_audio_onset.status,
+        CorrelationStatus::AbstainUncertain
+    );
+    assert_eq!(
+        low_audio_rate.hdmi_audio_onset.reason.as_deref(),
+        Some("insufficient_hid_anchor_audio_response")
+    );
+
     // Aligned HID anchor (anchor 100_000 -> onset 105_000 is +5_000 us <= 150_000 us) -> PASS
     let aligned =
         analyze_audio_haptics(&pcm, 2, 5_000, 100_000, &[100_000], &above_25hz, 500, 25);
@@ -273,7 +365,7 @@ fn sidecar_v1_emission_should1_to_should6_validation_gates() {
     let mut ring = VolatileImuRing::new(3_000).unwrap();
     ring.push(ImuSample {
         ts_us: 105_000,
-        gyro_x: 20,
+        gyro_x: 60,
         accel_z: 8192,
         ..ImuSample::default()
     });
