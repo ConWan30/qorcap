@@ -34,3 +34,4 @@ pub mod snap;
 pub mod hand;
 pub mod preflight;
 pub mod hash_stamp;
+pub mod qortrio;
