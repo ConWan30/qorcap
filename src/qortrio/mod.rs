@@ -1,13 +1,14 @@
 #![forbid(unsafe_code)]
 
-//! Phase 3 Step 2 (Track A): float-free UVC/HID clock-drift regression,
-//! volatile RAM-only 3-second IMU ring buffer with explicit zeroization,
-//! 48 kHz integer audio onset + >25 Hz VCM haptic masking, and
-//! `qortrio.sidecar.v1` canonical JSON emitter.
+//! Phase 3 Step 2 & Step 3 (Track A + Vision Reader): float-free UVC/HID clock-drift regression,
+//! volatile RAM-only 3-second IMU ring buffer with unforgeable zeroization token,
+//! 48 kHz integer audio onset + >25 Hz VCM haptic masking, conformal vision abstention + BCEA gate,
+//! and canonical `qortrio.sidecar.v1` JSON emitter.
 
 pub mod audio_haptics;
 pub mod clock_sync;
 pub mod sidecar_emitter;
+pub mod vision_reader;
 pub mod volatile_imu;
 
 pub use audio_haptics::{
@@ -22,4 +23,12 @@ pub use sidecar_emitter::{
     emit_signed_sidecar_v1, verify_emitted_sidecar_sig, CorrelationMetric, CorrelationStatus,
     SidecarEmitError, SidecarInput, SIDECAR_SCHEMA_V1, SIDECAR_SIGNING_DOMAIN,
 };
-pub use volatile_imu::{ImuSample, VolatileImuError, VolatileImuRing, MAX_RING_BUFFER_MS};
+pub use vision_reader::{
+    conservative_lower_bound_bps, evaluate_vision_observations, ActiveLearningEntry,
+    CalibrationGate, ConformalConfig, HudEventObs, OpticalFlowObs, VisionEvaluation,
+    MIN_CALIBRATION_SAMPLES,
+};
+pub use volatile_imu::{
+    ImuSample, VolatileImuError, VolatileImuRing, ZeroizedImuSummary, HID_ALIGN_WINDOW_US,
+    MAX_RING_BUFFER_MS,
+};

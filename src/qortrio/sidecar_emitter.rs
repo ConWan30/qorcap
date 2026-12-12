@@ -5,7 +5,7 @@ use core::fmt;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
 use super::clock_sync::{ClockSyncSummary, MAX_DRIFT_PPM, MIN_WARMUP_FRAMES};
-use super::volatile_imu::MAX_RING_BUFFER_MS;
+use super::volatile_imu::{ZeroizedImuSummary, MAX_RING_BUFFER_MS};
 
 pub const SIDECAR_SCHEMA_V1: &str = "qortrio.sidecar.v1";
 pub const SIDECAR_SIGNING_DOMAIN: &[u8] = b"qortrio.sidecar.v1\n";
@@ -54,10 +54,9 @@ impl CorrelationMetric {
 pub struct SidecarInput {
     pub parent_receipt_jcs_sha256: String,
     pub clock_sync: ClockSyncSummary,
-    pub ring_buffer_ms: u32,
-    pub imu_zeroized: bool,
+    /// Unforgeable token produced only by `VolatileImuRing::finalize_and_zeroize(...)` (SHOULD-6).
+    pub imu_summary: ZeroizedImuSummary,
     pub hid_inputs: CorrelationMetric,
-    pub imu_volatile: CorrelationMetric,
     pub hdmi_audio_onset: CorrelationMetric,
     pub haptics_rumble: CorrelationMetric,
     pub optical_flow: Option<CorrelationMetric>,
@@ -68,7 +67,6 @@ pub struct SidecarInput {
 pub enum SidecarEmitError {
     InvalidParentHash,
     InvalidClockSync,
-    ImuNotZeroized,
     InvalidRingBufferMs,
     InvalidCorrelation,
     SignatureError,
@@ -79,7 +77,6 @@ impl SidecarEmitError {
         match self {
             Self::InvalidParentHash => "INVALID_PARENT_HASH",
             Self::InvalidClockSync => "INVALID_CLOCK_SYNC",
-            Self::ImuNotZeroized => "IMU_NOT_ZEROIZED",
             Self::InvalidRingBufferMs => "INVALID_RING_BUFFER_MS",
             Self::InvalidCorrelation => "INVALID_CORRELATION",
             Self::SignatureError => "SIGNATURE_ERROR",
@@ -145,8 +142,6 @@ fn validate_metric(m: &CorrelationMetric) -> Result<(), SidecarEmitError> {
 }
 
 fn write_metric_jcs(m: &CorrelationMetric, out: &mut String) {
-    // Keys in strict UTF-16 lexicographical order:
-    // confidence_bps, offset_us, [reason], sample_count, status
     out.push_str("{\"confidence_bps\":");
     out.push_str(&m.confidence_bps.to_string());
     out.push_str(",\"offset_us\":");
@@ -164,11 +159,7 @@ fn write_metric_jcs(m: &CorrelationMetric, out: &mut String) {
 
 /// Emit and sign a canonical float-free `qortrio.sidecar.v1` JSON string.
 ///
-/// Fails closed if:
-/// - `parent_receipt_jcs_sha256` is not 64-char lowercase hex
-/// - `warmup_frames_dropped < 10` or `drift_ppm` outside `-5000..=5000`
-/// - `ring_buffer_ms` outside `1..=3000` or `imu_zeroized` is not `true`
-/// - any correlation metric violates `0..=10000` bps, `sample_count >= 0`, or missing non-empty reason on non-PASS
+/// Requires a `ZeroizedImuSummary` token (unforgeable proof that `VolatileImuRing::finalize_and_zeroize` ran).
 pub fn emit_signed_sidecar_v1(
     input: &SidecarInput,
     signing_key: &SigningKey,
@@ -181,11 +172,9 @@ pub fn emit_signed_sidecar_v1(
     {
         return Err(SidecarEmitError::InvalidClockSync);
     }
-    if input.ring_buffer_ms == 0 || input.ring_buffer_ms > MAX_RING_BUFFER_MS {
+    let ring_buffer_ms = input.imu_summary.ring_buffer_ms();
+    if ring_buffer_ms == 0 || ring_buffer_ms > MAX_RING_BUFFER_MS {
         return Err(SidecarEmitError::InvalidRingBufferMs);
-    }
-    if !input.imu_zeroized {
-        return Err(SidecarEmitError::ImuNotZeroized);
     }
 
     let optical_flow = input.optical_flow.clone().unwrap_or_else(|| {
@@ -194,10 +183,11 @@ pub fn emit_signed_sidecar_v1(
     let hud_events = input.hud_events.clone().unwrap_or_else(|| {
         CorrelationMetric::not_scorable_step2("vision_reader_not_enabled_in_step2")
     });
+    let imu_volatile = input.imu_summary.metric();
 
     for m in [
         &input.hid_inputs,
-        &input.imu_volatile,
+        imu_volatile,
         &input.hdmi_audio_onset,
         &input.haptics_rumble,
         &optical_flow,
@@ -209,8 +199,6 @@ pub fn emit_signed_sidecar_v1(
     let pub_hex = hex_encode(&signing_key.verifying_key().to_bytes());
     let key_id = format!("ed25519:{pub_hex}");
 
-    // Top-level keys in strict JCS UTF-16 order (without "sig"):
-    // clock_sync, correlations, imu_privacy, key_id, parent_receipt_jcs_sha256, schema
     let mut unsigned = String::with_capacity(512);
     unsigned.push_str("{\"clock_sync\":{\"drift_ppm\":");
     unsigned.push_str(&input.clock_sync.drift_ppm.to_string());
@@ -227,11 +215,11 @@ pub fn emit_signed_sidecar_v1(
     unsigned.push_str(",\"hud_events\":");
     write_metric_jcs(&hud_events, &mut unsigned);
     unsigned.push_str(",\"imu_volatile\":");
-    write_metric_jcs(&input.imu_volatile, &mut unsigned);
+    write_metric_jcs(imu_volatile, &mut unsigned);
     unsigned.push_str(",\"optical_flow\":");
     write_metric_jcs(&optical_flow, &mut unsigned);
     unsigned.push_str("},\"imu_privacy\":{\"ring_buffer_ms\":");
-    unsigned.push_str(&input.ring_buffer_ms.to_string());
+    unsigned.push_str(&ring_buffer_ms.to_string());
     unsigned.push_str(",\"zeroized\":true},\"key_id\":");
     escape_jcs_str(&key_id, &mut unsigned);
     unsigned.push_str(",\"parent_receipt_jcs_sha256\":");
@@ -245,7 +233,6 @@ pub fn emit_signed_sidecar_v1(
     msg.extend_from_slice(unsigned.as_bytes());
     let sig_hex = hex_encode(&signing_key.sign(&msg).to_bytes());
 
-    // "sig" sorts strictly after "schema", so appending before '}' preserves canonical JCS order.
     let mut signed = unsigned;
     signed.pop();
     signed.push_str(",\"sig\":");
