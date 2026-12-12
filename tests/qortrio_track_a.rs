@@ -248,6 +248,50 @@ fn volatile_imu_ring_capacity_timestamp_eviction_hid_gating_and_drop_wipe() {
         Some("insufficient_hid_anchor_response_rate")
     );
 
+    // N1: 300 aligned all-zero accel samples (0,0,0) with an anchor must NOT return PASS
+    let mut zero_accel_ring = VolatileImuRing::new(3_000).unwrap();
+    for i in 0..300i64 {
+        zero_accel_ring.push(ImuSample {
+            ts_us: 100_000 + i * 100,
+            gyro_x: 0,
+            gyro_y: 0,
+            gyro_z: 0,
+            accel_x: 0,
+            accel_y: 0,
+            accel_z: 0,
+        });
+    }
+    let zero_accel_tok = zero_accel_ring.finalize_and_zeroize(&[100_000], 5);
+    assert_eq!(
+        zero_accel_tok.metric().status,
+        CorrelationStatus::AbstainUncertain
+    );
+    assert_eq!(
+        zero_accel_tok.metric().reason.as_deref(),
+        Some("imu_below_noise_floor")
+    );
+
+    // N2: Duplicate HID anchors cannot inflate 1/3 response fraction into PASS on IMU
+    let mut dup_anchor_ring = VolatileImuRing::new(3_000).unwrap();
+    dup_anchor_ring.push(ImuSample {
+        ts_us: 105_000,
+        gyro_x: 80,
+        accel_z: 8192,
+        ..ImuSample::default()
+    });
+    let dup_anchor_tok = dup_anchor_ring.finalize_and_zeroize(
+        &[100_000, 100_000, 100_000, 400_000, 700_000],
+        5,
+    );
+    assert_eq!(
+        dup_anchor_tok.metric().status,
+        CorrelationStatus::AbstainUncertain
+    );
+    assert_eq!(
+        dup_anchor_tok.metric().reason.as_deref(),
+        Some("insufficient_hid_anchor_response_rate")
+    );
+
     // Aligned above-floor IMU inside 0..=150_000 us window -> PASS + zeroized
     let mut ok_ring = VolatileImuRing::new(3_000).unwrap();
     ok_ring.push(ImuSample {
@@ -340,6 +384,26 @@ fn audio_onset_hid_alignment_and_exact_25hz_haptic_cutoff() {
     );
     assert_eq!(
         low_audio_rate.hdmi_audio_onset.reason.as_deref(),
+        Some("insufficient_hid_anchor_audio_response")
+    );
+
+    // N2: Duplicate HID anchors cannot inflate 1/3 response fraction into PASS on audio
+    let dup_audio_rate = analyze_audio_haptics(
+        &pcm,
+        2,
+        5_000,
+        100_000,
+        &[100_000, 100_000, 100_000, 400_000, 700_000],
+        &above_25hz,
+        500,
+        25,
+    );
+    assert_eq!(
+        dup_audio_rate.hdmi_audio_onset.status,
+        CorrelationStatus::AbstainUncertain
+    );
+    assert_eq!(
+        dup_audio_rate.hdmi_audio_onset.reason.as_deref(),
         Some("insufficient_hid_anchor_audio_response")
     );
 

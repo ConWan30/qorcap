@@ -75,6 +75,11 @@ class TestQorTrioVisionSidecar(unittest.TestCase):
                 with self.assertRaises(LicensePolicyError):
                     validate_model_spec(bad)
 
+    def test_n3_allowed_model_with_objects365_dataset_rejected(self) -> None:
+        spec = ModelSpec(name="d-fine-n-coco", license_id="Apache-2.0", dataset="objects365")
+        with self.assertRaises(LicensePolicyError):
+            validate_model_spec(spec)
+
     def test_dis_optical_flow_q8_static_vs_moving_synthetic_frames(self) -> None:
         f0 = _synthetic_frame(0)
         f1 = _synthetic_frame(0)

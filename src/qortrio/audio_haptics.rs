@@ -104,14 +104,19 @@ pub fn analyze_audio_haptics(
     haptic_amp_threshold: i64,
     offset_us: i64,
 ) -> AudioHapticsReport {
+    // N2: Deduplicate HID anchors so repeated identical timestamps cannot inflate response fraction.
+    let mut unique_anchors = hid_anchor_timestamps_us.to_vec();
+    unique_anchors.sort_unstable();
+    unique_anchors.dedup();
+
     let effective_audio_threshold = audio_threshold.max(MIN_AUDIO_ONSET_FLOOR);
     let audio_onsets_us =
         detect_audio_onsets_48khz(pcm_48khz, channels, effective_audio_threshold, start_ts_us);
-    let mut anchor_hit = vec![false; hid_anchor_timestamps_us.len()];
+    let mut anchor_hit = vec![false; unique_anchors.len()];
     let mut aligned_audio_onsets_us = Vec::new();
     for &onset_us in &audio_onsets_us {
         let mut matched_any = false;
-        for (idx, &anchor) in hid_anchor_timestamps_us.iter().enumerate() {
+        for (idx, &anchor) in unique_anchors.iter().enumerate() {
             let dt = onset_us.saturating_sub(anchor);
             if (0..=HID_ALIGN_WINDOW_US).contains(&dt) {
                 anchor_hit[idx] = true;
@@ -123,10 +128,10 @@ pub fn analyze_audio_haptics(
         }
     }
     let responding_anchors = anchor_hit.iter().filter(|&&h| h).count() as i64;
-    let anchor_response_bps = if hid_anchor_timestamps_us.is_empty() {
+    let anchor_response_bps = if unique_anchors.is_empty() {
         0
     } else {
-        (responding_anchors * 10_000) / (hid_anchor_timestamps_us.len() as i64)
+        (responding_anchors * 10_000) / (unique_anchors.len() as i64)
     };
     let haptic_burst_windows = detect_haptic_bursts_gt25hz(haptic_signal_1khz, haptic_amp_threshold);
 
