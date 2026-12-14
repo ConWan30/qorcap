@@ -3,7 +3,7 @@ const RM=matchMedia('(prefers-reduced-motion: reduce)').matches;
 const $=(s,r=document)=>r.querySelector(s),$$=(s,r=document)=>[...r.querySelectorAll(s)];
 const clamp=(v,a=0,b=1)=>Math.min(b,Math.max(a,v)),lerp=(a,b,t)=>a+(b-a)*t;
 const ease=t=>t<.5?4*t*t*t:1-Math.pow(-2*t+2,3)/2,eo=t=>1-Math.pow(1-t,3);
-const CY='46,242,255',GD='255,194,61';
+const CY='46,242,255',GD='79,124,255';
 const enc=new TextEncoder();
 // SHA-256: WebCrypto with a tiny pure-JS fallback (for non-secure contexts)
 function sha256js(bytes){const K=new Uint32Array([0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2]);
@@ -248,3 +248,47 @@ $('#copy').addEventListener('click',async e=>{const t=$('#ps').innerText;try{awa
  let vis=false,i=0,tm=null;new IntersectionObserver(es=>{vis=es[0].isIntersecting;if(vis&&!tm)step()},{threshold:.3}).observe(L);
  function step(){if(!vis){tm=null;return}if(i>li.length){li.forEach(e=>e.classList.remove('on'));i=0;tm=setTimeout(step,900);return}
   if(i<li.length)li[i].classList.add('on');i++;tm=setTimeout(step,i>li.length?3200:1100)}})();
+/* ---------- Wave 4C: glass beam spotlight + Dual-Clock Differential Scope ---------- */
+(()=>{const RM=matchMedia('(prefers-reduced-motion: reduce)').matches;
+ if(matchMedia('(pointer:fine)').matches&&!RM){
+  document.addEventListener('pointermove',e=>{
+   const card=e.target&&e.target.closest?e.target.closest('.glass'):null;
+   if(!card)return;
+   const r=card.getBoundingClientRect();
+   card.style.setProperty('--mx',`${(e.clientX-r.left).toFixed(1)}px`);
+   card.style.setProperty('--my',`${(e.clientY-r.top).toFixed(1)}px`);
+  },{passive:true});
+ }
+ const scope=document.getElementById('trio-scope');
+ if(!scope)return;
+ const btns=[...scope.querySelectorAll('[data-cap-scope-btn]')];
+ const leadEl=scope.querySelector('[data-cap-scope-lead]');
+ const bodyEl=scope.querySelector('[data-cap-scope-body]');
+ const seamEl=scope.querySelector('[data-cap-scope-seam]');
+ const modes={
+  stamp:{
+   lead:'HASH-STAMP MODE · qorcap hash-stamp: ',
+   body:'Commits local SHA-256 segment head + HID chunk digests to an external Ed25519 timestamp oracle without uploading video.',
+   seam:'CLOCK SEAM · HASH-STAMP V1'
+  },
+  sidecar:{
+   lead:'TRACK D SIDECAR · qortrio.sidecar.v1: ',
+   body:'Pairs dual-clock drift/ring telemetry + bounded volatile IMU alignment summaries alongside the capture bundle.',
+   seam:'CLOCK SEAM · SIDECAR V1 BOUND'
+  },
+  bundle:{
+   lead:'COUPLED BUNDLE · QorHub /check/: ',
+   body:'Inspect receipt + qortrio.sidecar.v1 + qor.stamp.v1 + qorhub.keys.v1 offline together with deterministic SVG scope cards.',
+   seam:'BUNDLE READY -> QORHUB /CHECK/'
+  }
+ };
+ const setMode=key=>{
+  const m=modes[key]||modes.stamp;
+  btns.forEach(b=>b.setAttribute('aria-pressed',b.dataset.capScopeBtn===key?'true':'false'));
+  if(leadEl)leadEl.textContent=m.lead;
+  if(bodyEl)bodyEl.textContent=m.body;
+  if(seamEl)seamEl.textContent=m.seam;
+ };
+ btns.forEach(b=>b.addEventListener('click',()=>setMode(b.dataset.capScopeBtn)));
+ setMode('stamp');
+})();
