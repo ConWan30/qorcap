@@ -15,8 +15,8 @@ from .errors import EXIT_BAD_INPUT, QorAtlasError
 from .evaluate import SPENT_SESSIONS, canonical_bytes, guard_sessions, run_eval
 from .search import PREFILTERS, QuerySpec, extract_query, run_query
 from .store import (
-    index_session, list_library, load_index, resolve_timeline, sha256_file,
-    validate_session_id,
+    index_session, list_library, load_index, resolve_timeline, safe_write_bytes,
+    sha256_file, validate_output_dir, validate_session_id,
 )
 
 QUERY_NOTE = "Similar stick motion between recorded moments. A search result, not a judgement about play."
@@ -107,9 +107,13 @@ def _cmd_query(a):
         "note": QUERY_NOTE,
     }
     if a.save:
-        qd = Path(a.library) / "queries"
+        lib_dir = validate_output_dir(Path(a.library), label="--library")
+        qd = validate_output_dir(lib_dir / "queries", label="queries directory")
         qd.mkdir(parents=True, exist_ok=True)
-        (qd / f"{qid}.qoratlas.query.json").write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        safe_write_bytes(
+            qd / f"{qid}.qoratlas.query.json",
+            (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+        )
     if a.json:
         print(json.dumps(doc, indent=2, sort_keys=True))
     else:
@@ -177,10 +181,19 @@ def _cmd_eval(a):
     if sessions:
         guard_sessions(sessions)
     res = run_eval(a.sessions_root, a.out, sessions)
-    out = Path(a.out)
+    forbidden = tuple(Path(a.sessions_root) / sid for sid in SPENT_SESSIONS)
+    out = validate_output_dir(Path(a.out), forbidden_roots=forbidden, label="--out")
     data = canonical_bytes(res)
-    (out / "eval_results.json").write_bytes(json.dumps(res, indent=2, sort_keys=True).encode() + b"\n")
-    (out / "eval_results.deterministic.json").write_bytes(data)
+    safe_write_bytes(
+        out / "eval_results.json",
+        json.dumps(res, indent=2, sort_keys=True).encode("utf-8") + b"\n",
+        forbidden_roots=forbidden,
+    )
+    safe_write_bytes(
+        out / "eval_results.deterministic.json",
+        data,
+        forbidden_roots=forbidden,
+    )
 
     lines = []
     lines.append("Pilot reproduction (0.80 s window, 0.10 s stride, no gate, no pre-filter), cross-session, P@1 / P@5 / MRR")
@@ -206,7 +219,7 @@ def _cmd_eval(a):
         lines.append(f"  {sid} sha256 {res['source_sha256_after'][sid]}")
     lines.append(f"deterministic_sha256 (latency fields excluded): {hashlib.sha256(data).hexdigest()}")
     text = "\n".join(lines) + "\n"
-    (out / "eval_report.txt").write_text(text, encoding="utf-8")
+    safe_write_bytes(out / "eval_report.txt", text.encode("utf-8"), forbidden_roots=forbidden)
     print(text, end="")
     return 0 if res["reproduction_pass"] and res["source_unchanged"] else 1
 

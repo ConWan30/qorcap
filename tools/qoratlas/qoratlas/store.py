@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import stat
 from pathlib import Path
 
 import numpy as np
@@ -101,8 +102,9 @@ def _parse_json_object(path: Path, label: str | None = None) -> dict:
         raise QorAtlasError(f"cannot read {who}: {e}", EXIT_BAD_INPUT) from e
     try:
         obj = json.loads(text, parse_constant=_reject_json_constant)
-    except json.JSONDecodeError as e:
-        raise QorAtlasError(f"{who}: invalid JSON ({e.msg})", EXIT_BAD_INPUT) from e
+    except (json.JSONDecodeError, RecursionError) as e:
+        msg = e.msg if isinstance(e, json.JSONDecodeError) else str(e)
+        raise QorAtlasError(f"{who}: invalid JSON ({msg})", EXIT_BAD_INPUT) from e
     if not isinstance(obj, dict):
         raise QorAtlasError(f"{who}: expected a JSON object", EXIT_BAD_INPUT)
     return obj
@@ -203,8 +205,9 @@ def read_timeline(path: Path):
                     continue
                 try:
                     r = json.loads(line, parse_constant=_reject_json_constant)
-                except json.JSONDecodeError as e:
-                    raise QorAtlasError(f"{path.name}:{lineno}: invalid JSON ({e.msg})") from e
+                except (json.JSONDecodeError, RecursionError) as e:
+                    msg = e.msg if isinstance(e, json.JSONDecodeError) else str(e)
+                    raise QorAtlasError(f"{path.name}:{lineno}: invalid JSON ({msg})") from e
                 if not isinstance(r, dict):
                     raise QorAtlasError(f"{path.name}:{lineno}: JSONL record must be a JSON object")
                 t = r.get("type")
@@ -280,20 +283,113 @@ def _inside(child: Path, parent: Path) -> bool:
     try:
         child.resolve().relative_to(parent.resolve())
         return True
-    except ValueError:
+    except (OSError, ValueError):
         return False
+
+
+def validate_output_dir(
+    path: Path,
+    forbidden_roots: tuple[Path, ...] = (),
+    *,
+    label: str = "output directory",
+) -> Path:
+    if _is_symlink_or_junction(path) or _is_symlink_or_junction(path.parent):
+        raise QorAtlasError(f"refused symlink {label}: {path}", EXIT_BAD_INPUT)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        st = None
+    except OSError as e:
+        raise QorAtlasError(f"cannot inspect {label} {path}: {e}", EXIT_BAD_INPUT) from e
+    if st is not None:
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise QorAtlasError(f"{label} {path} must be a regular directory", EXIT_BAD_INPUT)
+    for root in forbidden_roots:
+        if _inside(path, root):
+            raise QorAtlasError(
+                f"{label} {path} is inside session folder {root}; write outputs to a separate folder",
+                EXIT_BAD_INPUT,
+            )
+    return path
+
+
+def validate_output_file(
+    path: Path,
+    forbidden_roots: tuple[Path, ...] = (),
+    *,
+    label: str | None = None,
+) -> Path:
+    who = label or str(path)
+    if _is_symlink_or_junction(path) or _is_symlink_or_junction(path.parent):
+        raise QorAtlasError(f"refused symlink output path: {who}", EXIT_BAD_INPUT)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        st = None
+    except OSError as e:
+        raise QorAtlasError(f"cannot inspect output file {who}: {e}", EXIT_BAD_INPUT) from e
+    if st is not None:
+        if stat.S_ISLNK(st.st_mode):
+            raise QorAtlasError(f"refused symlink output file: {who}", EXIT_BAD_INPUT)
+        if not stat.S_ISREG(st.st_mode):
+            raise QorAtlasError(f"refused non-regular output path: {who}", EXIT_BAD_INPUT)
+        if st.st_nlink > 1:
+            raise QorAtlasError(f"refused hardlinked output file (nlink={st.st_nlink}): {who}", EXIT_BAD_INPUT)
+    try:
+        parent_real = path.parent.resolve()
+        child_real = parent_real / path.name
+        if path.exists():
+            actual_real = path.resolve()
+            if actual_real.parent != parent_real:
+                raise QorAtlasError(f"refused output path resolving outside {path.parent}: {who}", EXIT_BAD_INPUT)
+            child_real = actual_real
+    except OSError as e:
+        raise QorAtlasError(f"cannot resolve output path {who}: {e}", EXIT_BAD_INPUT) from e
+    for root in forbidden_roots:
+        if _inside(child_real, root):
+            raise QorAtlasError(
+                f"refused output file inside session folder {root}: {who}",
+                EXIT_BAD_INPUT,
+            )
+    return path
+
+
+def safe_write_bytes(path: Path, data: bytes, forbidden_roots: tuple[Path, ...] = ()) -> None:
+    validate_output_file(path, forbidden_roots=forbidden_roots)
+    flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags, 0o644)
+    except OSError as e:
+        raise QorAtlasError(f"cannot write {path}: {e}", EXIT_BAD_INPUT) from e
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise QorAtlasError(f"refused non-regular output file: {path}", EXIT_BAD_INPUT)
+        if st.st_nlink > 1:
+            raise QorAtlasError(f"refused hardlinked output file (nlink={st.st_nlink}): {path}", EXIT_BAD_INPUT)
+        os.ftruncate(fd, 0)
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            written += os.write(fd, view[written:])
+    except OSError as e:
+        raise QorAtlasError(f"cannot write {path}: {e}", EXIT_BAD_INPUT) from e
+    finally:
+        os.close(fd)
 
 
 def index_session(session, out_dir, force: bool = False) -> dict:
     src = resolve_timeline(session)
     session_dir = src.parent
     session_id = validate_session_id(session_dir.name)
-    out = Path(out_dir)
-    if _is_symlink_or_junction(out):
-        raise QorAtlasError(f"--out {out} must not be a symlink", EXIT_BAD_INPUT)
-    if _inside(out, session_dir):
-        raise QorAtlasError(f"--out {out} is inside the session folder; write sidecars to a separate folder")
-    manifest_path = out / f"{session_id}.qoratlas.json"
+    forbidden = (session_dir,)
+    out = validate_output_dir(Path(out_dir), forbidden_roots=forbidden, label="--out")
+    manifest_path = validate_output_file(out / f"{session_id}.qoratlas.json", forbidden_roots=forbidden)
+    target_names = [f"{session_id}.qoratlas.{kind}.npy" for kind in ARRAY_KINDS]
+    for name in target_names:
+        validate_output_file(out / name, forbidden_roots=forbidden)
+    validate_output_file(out / LIBRARY_NAME, forbidden_roots=forbidden)
+    _verify_existing_library(out, replacing_session_id=session_id)
     if manifest_path.exists() and not force:
         raise QorAtlasError(f"{manifest_path} already exists (use --force to rebuild)", EXIT_OUTPUT_EXISTS)
 
@@ -355,27 +451,63 @@ def index_session(session, out_dir, force: bool = False) -> dict:
                         "status": "proposed_default_not_tuned"},
         "stats": {"duration_s": stats["duration_s"], "grid_samples": stats["grid_samples"]},
     }
+    validate_output_dir(out, forbidden_roots=forbidden, label="--out")
     out.mkdir(parents=True, exist_ok=True)
     for name, b in blobs.items():
-        (out / name).write_bytes(b)
-    manifest_path.write_bytes(_json_bytes(manifest))
-    _update_library(out)
+        safe_write_bytes(out / name, b, forbidden_roots=forbidden)
+    safe_write_bytes(manifest_path, _json_bytes(manifest), forbidden_roots=forbidden)
+    _update_library(out, updated_session_id=session_id, forbidden_roots=forbidden)
     sha_after = sha256_file(src)
     if sha_after != sha_before:
         raise QorAtlasError(f"{src} changed while indexing")
     return manifest
 
 
-def _update_library(out: Path) -> None:
-    entries = []
-    for mp in sorted(out.glob("*.qoratlas.json")):
-        m = _parse_json_object(mp, label=mp.name)
-        if m.get("schema") != INDEX_SCHEMA:
+def _verify_existing_library(out: Path, *, replacing_session_id: str | None = None) -> dict[str, dict]:
+    lib_path = out / LIBRARY_NAME
+    if _is_symlink_or_junction(lib_path):
+        raise QorAtlasError(f"{lib_path} must not be a symlink", EXIT_BAD_INPUT)
+    if not lib_path.exists():
+        return {}
+    existing = _load_library_index(out)
+    for sid, entry in existing.items():
+        if sid == replacing_session_id:
             continue
-        sid = validate_session_id(m.get("session_id"), label=f"{mp.name}:session_id")
-        entries.append({"session_id": sid, "manifest": mp.name, "manifest_sha256": sha256_file(mp)})
+        mp = _safe_library_child(out, entry["manifest"], label="manifest")
+        if not mp.is_file():
+            raise QorAtlasError(f"{mp}: missing manifest listed in {LIBRARY_NAME}", EXIT_BAD_INPUT)
+        if sha256_file(mp) != entry["manifest_sha256"]:
+            raise QorAtlasError(
+                f"{mp}: existing manifest SHA-256 does not match {LIBRARY_NAME}; refusing to rewrite library",
+                EXIT_BAD_INPUT,
+            )
+    return existing
+
+
+def _update_library(
+    out: Path,
+    *,
+    updated_session_id: str | None = None,
+    forbidden_roots: tuple[Path, ...] = (),
+) -> None:
+    entries_by_id = _verify_existing_library(out, replacing_session_id=updated_session_id)
+    if updated_session_id is not None:
+        mp = _safe_library_child(out, f"{updated_session_id}.qoratlas.json", label="manifest")
+        entries_by_id[updated_session_id] = {
+            "session_id": updated_session_id,
+            "manifest": mp.name,
+            "manifest_sha256": sha256_file(mp),
+        }
+    elif not entries_by_id:
+        for mp in sorted(out.glob("*.qoratlas.json")):
+            m = _parse_json_object(mp, label=mp.name)
+            if m.get("schema") != INDEX_SCHEMA:
+                continue
+            sid = validate_session_id(m.get("session_id"), label=f"{mp.name}:session_id")
+            entries_by_id[sid] = {"session_id": sid, "manifest": mp.name, "manifest_sha256": sha256_file(mp)}
+    entries = [entries_by_id[sid] for sid in sorted(entries_by_id)]
     lib = {"schema": LIBRARY_SCHEMA, "sessions": entries}
-    (out / LIBRARY_NAME).write_bytes(_json_bytes(lib))
+    safe_write_bytes(out / LIBRARY_NAME, _json_bytes(lib), forbidden_roots=forbidden_roots)
 
 
 def _load_library_index(lib: Path) -> dict[str, dict]:

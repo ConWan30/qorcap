@@ -19,7 +19,10 @@ from .core import (
 )
 from .errors import EXIT_BAD_INPUT, EXIT_SEALED_SESSION, QorAtlasError
 from .search import QuerySpec, candidate_windows, extract_query, run_query
-from .store import _inside, index_session, load_index, resolve_timeline, sha256_file
+from .store import (
+    index_session, load_index, resolve_timeline, sha256_file,
+    validate_output_dir, validate_output_file,
+)
 
 SPENT_SESSIONS = ("20261121-124027", "20261121-112923")
 CATEGORIES = [
@@ -228,15 +231,11 @@ def run_eval(sessions_root, out_dir, sessions=None) -> dict:
     for sid in SPENT_SESSIONS:
         srcs[sid] = resolve_timeline(root / sid, expected_root=root, expected_session_id=sid)
 
-    out = Path(out_dir)
-    lib = out / "library"
-    for sid in SPENT_SESSIONS:
-        session_dir = srcs[sid].parent
-        if _inside(out, session_dir) or _inside(lib, session_dir):
-            raise QorAtlasError(
-                f"--out {out} is inside session folder {session_dir}; write eval outputs to a separate folder",
-                EXIT_BAD_INPUT,
-            )
+    forbidden = tuple(srcs[sid].parent for sid in SPENT_SESSIONS)
+    out = validate_output_dir(Path(out_dir), forbidden_roots=forbidden, label="--out")
+    lib = validate_output_dir(out / "library", forbidden_roots=forbidden, label="--out/library")
+    for fname in ("eval_results.json", "eval_results.deterministic.json", "eval_report.txt"):
+        validate_output_file(out / fname, forbidden_roots=forbidden)
 
     sha_before = {sid: sha256_file(p) for sid, p in srcs.items()}
     lib.mkdir(parents=True, exist_ok=True)

@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import shutil
 from pathlib import Path
 
@@ -383,3 +384,126 @@ def test_path_traversal_blocked_in_session_ids_and_array_filenames(tmp_path, cap
     assert "arrays.sig.file" in err
     assert "plain filename" in err
     assert run(["query", "--from", "sessA", "--at", "3.0", "--library", str(lib)]) == 2
+
+
+def _hardlink_or_mock(monkeypatch_ctx, link_path: Path, target_path: Path) -> None:
+    try:
+        os.link(target_path, link_path)
+    except OSError:
+        shutil.copyfile(target_path, link_path)
+        real_lstat = os.lstat
+        target_str = os.fspath(link_path)
+
+        class _FakeStat:
+            def __init__(self, base, nlink: int):
+                self._base = base
+                self.st_nlink = nlink
+
+            def __getattr__(self, name: str):
+                return getattr(self._base, name)
+
+        def spy_lstat(path, *a, **kw):
+            st = real_lstat(path, *a, **kw)
+            if os.fspath(path) == target_str:
+                return _FakeStat(st, 2)
+            return st
+
+        monkeypatch_ctx.setattr(os, "lstat", spy_lstat)
+
+
+def test_output_writes_refuse_symlinks_and_hardlinks_into_source(tmp_path, monkeypatch, capsys):
+    sess_a = write_session(tmp_path / "src", "sessA", seed=1)
+    orig_sha = sha(sess_a / "hand_timeline.v0.jsonl")
+
+    # 1. Symlinked --out directory
+    sym_out = tmp_path / "sym_out"
+    with monkeypatch.context() as mp:
+        _link_or_mock(mp, sym_out, sess_a, is_dir=True)
+        assert run(["index", str(sess_a), "--out", str(sym_out), "--force"]) == 2
+    assert sha(sess_a / "hand_timeline.v0.jsonl") == orig_sha
+
+    # 2. Symlinked sidecar output file pointing to source timeline
+    out_sym_file = tmp_path / "out_sym_file"
+    out_sym_file.mkdir(parents=True, exist_ok=True)
+    with monkeypatch.context() as mp:
+        _link_or_mock(mp, out_sym_file / "sessA.qoratlas.sig.npy", sess_a / "hand_timeline.v0.jsonl", is_dir=False)
+        assert run(["index", str(sess_a), "--out", str(out_sym_file), "--force"]) == 2
+    assert sha(sess_a / "hand_timeline.v0.jsonl") == orig_sha
+
+    # 3. Hardlinked sidecar output file linked to source timeline
+    out_hard_file = tmp_path / "out_hard_file"
+    out_hard_file.mkdir(parents=True, exist_ok=True)
+    with monkeypatch.context() as mp:
+        _hardlink_or_mock(mp, out_hard_file / "sessA.qoratlas.sig.npy", sess_a / "hand_timeline.v0.jsonl")
+        assert run(["index", str(sess_a), "--out", str(out_hard_file), "--force"]) == 2
+    assert sha(sess_a / "hand_timeline.v0.jsonl") == orig_sha
+
+    # 4. Symlinked library/queries directory and hardlinked query JSON output
+    lib1 = tmp_path / "lib1"
+    assert run(["index", str(sess_a), "--out", str(lib1)]) == 0
+    capsys.readouterr()
+    assert run(["query", "--from", "sessA", "--at", "3.0", "--scope", "all", "--library", str(lib1), "--json"]) == 0
+    qid = json.loads(capsys.readouterr().out)["query_id"]
+
+    with monkeypatch.context() as mp:
+        _link_or_mock(mp, lib1 / "queries", sess_a, is_dir=True)
+        assert run(["query", "--from", "sessA", "--at", "3.0", "--scope", "all", "--library", str(lib1), "--save"]) == 2
+    assert sha(sess_a / "hand_timeline.v0.jsonl") == orig_sha
+
+    lib2 = tmp_path / "lib2"
+    assert run(["index", str(sess_a), "--out", str(lib2)]) == 0
+    (lib2 / "queries").mkdir(parents=True, exist_ok=True)
+    with monkeypatch.context() as mp:
+        _hardlink_or_mock(mp, lib2 / "queries" / f"{qid}.qoratlas.query.json", sess_a / "hand_timeline.v0.jsonl")
+        assert run(["query", "--from", "sessA", "--at", "3.0", "--scope", "all", "--library", str(lib2), "--save"]) == 2
+    assert sha(sess_a / "hand_timeline.v0.jsonl") == orig_sha
+
+    # 5. Hardlinked eval_results.json output in eval --out
+    spent_root = tmp_path / "spent"
+    s0 = write_session(spent_root, SPENT_SESSIONS[0], seed=1)
+    write_session(spent_root, SPENT_SESSIONS[1], seed=2)
+    spent_sha = sha(s0 / "hand_timeline.v0.jsonl")
+    ev_out = tmp_path / "ev_out"
+    ev_out.mkdir(parents=True, exist_ok=True)
+    with monkeypatch.context() as mp:
+        _hardlink_or_mock(mp, ev_out / "eval_results.json", s0 / "hand_timeline.v0.jsonl")
+        assert run(["eval", "--sessions-root", str(spent_root), "--out", str(ev_out)]) == 2
+    assert sha(s0 / "hand_timeline.v0.jsonl") == spent_sha
+
+
+def test_index_refuses_to_repin_externally_edited_manifest(tmp_path):
+    a = write_session(tmp_path / "src", "sessA", seed=1)
+    b = write_session(tmp_path / "src", "sessB", seed=2)
+    lib = tmp_path / "lib"
+    assert run(["index", str(a), "--out", str(lib)]) == 0
+    mp_a = lib / "sessA.qoratlas.json"
+    m_a = json.loads(mp_a.read_text(encoding="utf-8"))
+    m_a["segments"][0]["row_start"] += 5
+    mp_a.write_text(json.dumps(m_a, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+    lib_before = (lib / "qoratlas.library.json").read_bytes()
+
+    assert run(["index", str(b), "--out", str(lib)]) == 2
+    assert not (lib / "sessB.qoratlas.json").exists()
+    assert (lib / "qoratlas.library.json").read_bytes() == lib_before
+    assert run(["inspect", "sessA", "--library", str(lib)]) == 2
+
+
+def test_deeply_nested_json_exits_2_cleanly(tmp_path):
+    nested = "[" * 5000 + "]" * 5000
+    sess = tmp_path / "src" / "deep_sess"
+    sess.mkdir(parents=True, exist_ok=True)
+    (sess / "hand_timeline.v0.jsonl").write_text(nested + "\n", encoding="utf-8", newline="\n")
+    out = tmp_path / "deep_out"
+    assert run(["index", str(sess), "--out", str(out)]) == 2
+    assert not out.exists()
+
+    _, _, lib = build_lib(tmp_path / "manifest_case")
+    (lib / "sessA.qoratlas.json").write_text(nested + "\n", encoding="utf-8", newline="\n")
+    _update_lib_entry_sha(lib, "sessA")
+    assert run(["inspect", "sessA", "--library", str(lib)]) == 2
+
+
+def test_huge_stride_exits_2_cleanly(tmp_path):
+    _, _, lib = build_lib(tmp_path)
+    assert run(["query", "--from", "sessA", "--at", "3.0", "--library", str(lib), "--stride", "1e308"]) == 2
+    assert run(["query", "--from", "sessA", "--at", "3.0", "--library", str(lib), "--stride", "1e30"]) == 2

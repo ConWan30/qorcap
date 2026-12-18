@@ -41,8 +41,14 @@ class QuerySpec:
             raise QorAtlasError(f"unknown button {self.button!r}; known: {', '.join(BUTTON_BITS)}")
         if not math.isfinite(self.window_s) or not (MIN_WINDOW_S - 1e-9 <= self.window_s <= MAX_WINDOW_S + 1e-9):
             raise QorAtlasError(f"--window must be between {MIN_WINDOW_S} and {MAX_WINDOW_S} s")
-        if not math.isfinite(self.stride_s) or self.stride_s <= 0:
+        if not math.isfinite(self.stride_s) or self.stride_s <= 0 or not math.isfinite(self.stride_s * FS):
             raise QorAtlasError("--stride must be a finite number > 0")
+        try:
+            scaled_stride = int(round(self.stride_s * FS))
+        except (OverflowError, ValueError) as e:
+            raise QorAtlasError("--stride is too large") from e
+        if scaled_stride >= (1 << 63):
+            raise QorAtlasError("--stride is too large")
         if self.scope not in ("cross", "within", "all"):
             raise QorAtlasError("--scope must be cross, within or all")
         if self.rerank not in ("dtw", "none"):
@@ -81,7 +87,17 @@ def extract_query(idx, anchor_s: float, window_s: float):
 def candidate_windows(idx, spec: QuerySpec, stride_override=None):
     win = window_len(spec.window_s)
     pre = pre_samples(spec.window_s)
-    stride = int(stride_override) if stride_override else max(1, int(round(spec.stride_s * FS)))
+    if stride_override:
+        stride = int(stride_override)
+    else:
+        if not math.isfinite(spec.stride_s) or spec.stride_s <= 0 or not math.isfinite(spec.stride_s * FS):
+            raise QorAtlasError("--stride must be a finite number > 0")
+        try:
+            stride = max(1, int(round(spec.stride_s * FS)))
+        except (OverflowError, ValueError) as e:
+            raise QorAtlasError("--stride is too large") from e
+        if stride >= (1 << 63):
+            raise QorAtlasError("--stride is too large")
     out = []
     for seg in idx.segments:
         sl = idx.seg_slice(seg)
