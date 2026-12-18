@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import math
 import os
+import re
 from pathlib import Path
 
 import numpy as np
@@ -15,80 +17,234 @@ from .core import (
     CANON_SCALE, CHANNELS, DEFAULT_STRIDE_S, DEFAULT_WINDOW_S, FS, GAP_SPLIT_S,
     LOW_MOTION_POS_RMS, LOW_MOTION_VEL_RMS, MIN_SEG_S, build_segments,
 )
-from .errors import EXIT_BAD_INPUT, EXIT_OUTPUT_EXISTS, EXIT_UNSUPPORTED_DEVICE, QorAtlasError
+from .errors import (
+    EXIT_BAD_INPUT, EXIT_OUTPUT_EXISTS, EXIT_SEALED_SESSION, EXIT_UNSUPPORTED_DEVICE,
+    QorAtlasError,
+)
 
 TIMELINE_NAME = "hand_timeline.v0.jsonl"
 TIMELINE_SCHEMA = "qorcap-hand-timeline/v0"
 EDGE_MODEL = "dualsense_edge"
 INDEX_SCHEMA = "qoratlas.v0"
+LIBRARY_SCHEMA = "qoratlas.library.v0"
 LIBRARY_NAME = "qoratlas.library.json"
 ARRAY_KINDS = ("sig", "ctx", "btn", "t")
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+EXPECTED_ARRAY_DTYPES = {
+    "sig": np.dtype("<f4"),
+    "ctx": np.dtype("<f4"),
+    "btn": np.dtype("<u4"),
+    "t": np.dtype("<i8"),
+}
+_TIMELINE_INT_FIELDS = ("t_us", "lx", "ly", "rx", "ry", "l2", "r2", "buttons")
+_SEGMENT_INT_FIELDS = (
+    "seg", "sample_start", "n_samples", "row_start", "row_end", "t_start_us", "t_end_us",
+)
+
+
+def _is_symlink_or_junction(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    if hasattr(path, "is_junction") and path.is_junction():
+        return True
+    return False
+
+
+def validate_session_id(session_id: object, label: str = "session_id") -> str:
+    if not isinstance(session_id, str) or not session_id:
+        raise QorAtlasError(f"{label} must be a non-empty string", EXIT_BAD_INPUT)
+    if session_id == "." or ".." in session_id or "/" in session_id or "\\" in session_id:
+        raise QorAtlasError(f"invalid {label} {session_id!r}: path traversal is not allowed", EXIT_BAD_INPUT)
+    if not _SESSION_ID_RE.fullmatch(session_id):
+        raise QorAtlasError(
+            f"invalid {label} {session_id!r}: allowed characters are [A-Za-z0-9._-]",
+            EXIT_BAD_INPUT,
+        )
+    return session_id
+
+
+def _validate_basename(name: object, label: str = "filename") -> str:
+    if not isinstance(name, str) or not name:
+        raise QorAtlasError(f"{label} must be a non-empty string", EXIT_BAD_INPUT)
+    if name == "." or ".." in name or "/" in name or "\\" in name or Path(name).name != name:
+        raise QorAtlasError(
+            f"invalid {label} {name!r}: must be a plain filename inside the library",
+            EXIT_BAD_INPUT,
+        )
+    return name
+
+
+def _safe_library_child(lib: Path, filename: object, label: str = "filename") -> Path:
+    clean = _validate_basename(filename, label=label)
+    child = lib / clean
+    if _is_symlink_or_junction(child):
+        raise QorAtlasError(f"{label} {clean!r} must not be a symlink", EXIT_BAD_INPUT)
+    try:
+        rel = child.resolve().relative_to(lib.resolve())
+    except (OSError, ValueError) as e:
+        raise QorAtlasError(f"{label} {clean!r} escapes library directory {lib}", EXIT_BAD_INPUT) from e
+    if len(rel.parts) != 1 or rel.parts[0] != clean:
+        raise QorAtlasError(f"{label} {clean!r} must resolve directly inside {lib}", EXIT_BAD_INPUT)
+    return child
+
+
+def _reject_json_constant(token: str) -> None:
+    raise QorAtlasError(f"non-finite JSON constant {token!r} is not allowed", EXIT_BAD_INPUT)
+
+
+def _parse_json_object(path: Path, label: str | None = None) -> dict:
+    who = label or path.name
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        raise QorAtlasError(f"cannot read {who}: {e}", EXIT_BAD_INPUT) from e
+    try:
+        obj = json.loads(text, parse_constant=_reject_json_constant)
+    except json.JSONDecodeError as e:
+        raise QorAtlasError(f"{who}: invalid JSON ({e.msg})", EXIT_BAD_INPUT) from e
+    if not isinstance(obj, dict):
+        raise QorAtlasError(f"{who}: expected a JSON object", EXIT_BAD_INPUT)
+    return obj
+
+
+def _require_int_value(val: object, label: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise QorAtlasError(f"{label} must be an integer", EXIT_BAD_INPUT)
+    if val < -(1 << 63) or val >= (1 << 63):
+        raise QorAtlasError(f"{label} is out of int64 range", EXIT_BAD_INPUT)
+    return val
+
+
+def _require_finite_number(val: object, label: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+        raise QorAtlasError(f"{label} must be a finite number", EXIT_BAD_INPUT)
+    return float(val)
 
 
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for block in iter(lambda: f.read(1 << 20), b""):
-            h.update(block)
+    try:
+        with open(path, "rb") as f:
+            for block in iter(lambda: f.read(1 << 20), b""):
+                h.update(block)
+    except OSError as e:
+        raise QorAtlasError(f"cannot read {path}: {e}", EXIT_BAD_INPUT) from e
     return h.hexdigest()
 
 
-def resolve_timeline(session: str | os.PathLike) -> Path:
+def resolve_timeline(
+    session: str | os.PathLike,
+    *,
+    expected_root: Path | None = None,
+    expected_session_id: str | None = None,
+) -> Path:
     p = Path(session)
+    if _is_symlink_or_junction(p):
+        raise QorAtlasError(f"refused symlink path: {p}", EXIT_SEALED_SESSION)
     if p.is_dir():
-        p = p / TIMELINE_NAME
-    if p.name != TIMELINE_NAME:
-        raise QorAtlasError(f"expected a session folder or {TIMELINE_NAME}, got {p.name}")
-    if not p.is_file():
-        raise QorAtlasError(f"missing {p}")
-    return p
+        session_dir = p
+        timeline = p / TIMELINE_NAME
+    else:
+        timeline = p
+        session_dir = p.parent
+    if _is_symlink_or_junction(session_dir):
+        raise QorAtlasError(f"refused symlink session directory: {session_dir}", EXIT_SEALED_SESSION)
+    if _is_symlink_or_junction(timeline):
+        raise QorAtlasError(f"refused symlink timeline: {timeline}", EXIT_SEALED_SESSION)
+    if timeline.name != TIMELINE_NAME:
+        raise QorAtlasError(f"expected a session folder or {TIMELINE_NAME}, got {timeline.name}")
+    if not timeline.is_file():
+        raise QorAtlasError(f"missing {timeline}")
+    try:
+        session_dir_real = session_dir.resolve(strict=True)
+        timeline_real = timeline.resolve(strict=True)
+    except OSError as e:
+        raise QorAtlasError(f"cannot resolve timeline {timeline}: {e}", EXIT_BAD_INPUT) from e
+    if timeline_real.parent != session_dir_real or timeline_real.name != TIMELINE_NAME:
+        raise QorAtlasError(
+            f"refused symlinked timeline outside {session_dir}: {timeline}",
+            EXIT_SEALED_SESSION,
+        )
+    if expected_root is not None and expected_session_id is not None:
+        try:
+            root_real = expected_root.resolve(strict=True)
+        except OSError as e:
+            raise QorAtlasError(f"cannot resolve sessions root {expected_root}: {e}", EXIT_BAD_INPUT) from e
+        if session_dir_real != root_real / expected_session_id:
+            raise QorAtlasError(
+                f"refused session path resolving outside {expected_root / expected_session_id}: {session_dir}",
+                EXIT_SEALED_SESSION,
+            )
+    return timeline
 
 
 def read_timeline(path: Path):
     """Stream the timeline read-only. Returns header, arrays of in rows, line numbers."""
+    if _is_symlink_or_junction(path) or _is_symlink_or_junction(path.parent):
+        raise QorAtlasError(f"refused symlink timeline: {path}", EXIT_SEALED_SESSION)
+    try:
+        if path.resolve(strict=True).parent != path.parent.resolve(strict=True):
+            raise QorAtlasError(
+                f"refused symlinked timeline outside {path.parent}: {path}",
+                EXIT_SEALED_SESSION,
+            )
+    except OSError as e:
+        raise QorAtlasError(f"cannot access {path}: {e}", EXIT_BAD_INPUT) from e
+
     header = None
     rows = []
     lines = []
-    with open(path, "r", encoding="utf-8") as f:
-        for lineno, line in enumerate(f, start=1):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                r = json.loads(line)
-            except json.JSONDecodeError as e:
-                raise QorAtlasError(f"{path.name}:{lineno}: invalid JSON ({e.msg})")
-            t = r.get("type")
-            if header is None:
-                if t != "header":
-                    raise QorAtlasError(f"{path.name}: first record is not a header")
-                header = r
-                if header.get("schema") != TIMELINE_SCHEMA:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for lineno, line in enumerate(f, start=1):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    r = json.loads(line, parse_constant=_reject_json_constant)
+                except json.JSONDecodeError as e:
+                    raise QorAtlasError(f"{path.name}:{lineno}: invalid JSON ({e.msg})") from e
+                if not isinstance(r, dict):
+                    raise QorAtlasError(f"{path.name}:{lineno}: JSONL record must be a JSON object")
+                t = r.get("type")
+                if header is None:
+                    if t != "header":
+                        raise QorAtlasError(f"{path.name}: first record is not a header")
+                    header = r
+                    if header.get("schema") != TIMELINE_SCHEMA:
+                        raise QorAtlasError(
+                            f"{path.name}: unsupported schema {header.get('schema')!r}; expected {TIMELINE_SCHEMA}")
+                    if header.get("device_model") != EDGE_MODEL:
+                        raise QorAtlasError(
+                            f"{path.name}: device_model {header.get('device_model')!r} is not supported; "
+                            f"QorAtlas v1 reads DualSense Edge ({EDGE_MODEL}) sessions only",
+                            EXIT_UNSUPPORTED_DEVICE)
+                    continue
+                if t != "in":
+                    continue
+                if r.get("device_model", EDGE_MODEL) != EDGE_MODEL:
                     raise QorAtlasError(
-                        f"{path.name}: unsupported schema {header.get('schema')!r}; expected {TIMELINE_SCHEMA}")
-                if header.get("device_model") != EDGE_MODEL:
-                    raise QorAtlasError(
-                        f"{path.name}: device_model {header.get('device_model')!r} is not supported; "
-                        f"QorAtlas v1 reads DualSense Edge ({EDGE_MODEL}) sessions only",
+                        f"{path.name}:{lineno}: in row device_model {r.get('device_model')!r} is not {EDGE_MODEL}",
                         EXIT_UNSUPPORTED_DEVICE)
-                continue
-            if t != "in":
-                continue
-            if r.get("device_model", EDGE_MODEL) != EDGE_MODEL:
-                raise QorAtlasError(
-                    f"{path.name}:{lineno}: in row device_model {r.get('device_model')!r} is not {EDGE_MODEL}",
-                    EXIT_UNSUPPORTED_DEVICE)
-            try:
-                rows.append((r["t_us"], r["lx"], r["ly"], r["rx"], r["ry"], r["l2"], r["r2"], r["buttons"]))
-            except KeyError as e:
-                raise QorAtlasError(f"{path.name}:{lineno}: in row missing field {e.args[0]}")
-            lines.append(lineno)
+                row_vals = []
+                for key in _TIMELINE_INT_FIELDS:
+                    if key not in r:
+                        raise QorAtlasError(f"{path.name}:{lineno}: in row missing field {key}")
+                    row_vals.append(_require_int_value(r[key], f"{path.name}:{lineno}: in row field {key}"))
+                rows.append(tuple(row_vals))
+                lines.append(lineno)
+    except (OSError, UnicodeDecodeError) as e:
+        raise QorAtlasError(f"cannot read {path.name}: {e}", EXIT_BAD_INPUT) from e
     if header is None:
         raise QorAtlasError(f"{path.name}: empty file")
     if len(rows) < 2:
         raise QorAtlasError(f"{path.name}: fewer than 2 in rows")
-    arr = np.array(rows, dtype=np.int64)
-    if np.any(np.diff(arr[:, 0]) < 0):
+    try:
+        arr = np.array(rows, dtype=np.int64)
+    except (ValueError, OverflowError) as e:
+        raise QorAtlasError(f"{path.name}: invalid numeric timeline rows ({e})", EXIT_BAD_INPUT) from e
+    if np.any(arr[1:, 0] < arr[:-1, 0]):
         raise QorAtlasError(f"{path.name}: in row t_us goes backwards")
     return header, arr, np.array(lines, dtype=np.int64)
 
@@ -131,8 +287,10 @@ def _inside(child: Path, parent: Path) -> bool:
 def index_session(session, out_dir, force: bool = False) -> dict:
     src = resolve_timeline(session)
     session_dir = src.parent
-    session_id = session_dir.name
+    session_id = validate_session_id(session_dir.name)
     out = Path(out_dir)
+    if _is_symlink_or_junction(out):
+        raise QorAtlasError(f"--out {out} must not be a symlink", EXIT_BAD_INPUT)
     if _inside(out, session_dir):
         raise QorAtlasError(f"--out {out} is inside the session folder; write sidecars to a separate folder")
     manifest_path = out / f"{session_id}.qoratlas.json"
@@ -211,13 +369,114 @@ def index_session(session, out_dir, force: bool = False) -> dict:
 def _update_library(out: Path) -> None:
     entries = []
     for mp in sorted(out.glob("*.qoratlas.json")):
-        m = json.loads(mp.read_text(encoding="utf-8"))
+        m = _parse_json_object(mp, label=mp.name)
         if m.get("schema") != INDEX_SCHEMA:
             continue
-        entries.append({"session_id": m["session_id"], "manifest": mp.name,
-                        "manifest_sha256": sha256_file(mp)})
-    lib = {"schema": "qoratlas.library.v0", "sessions": entries}
+        sid = validate_session_id(m.get("session_id"), label=f"{mp.name}:session_id")
+        entries.append({"session_id": sid, "manifest": mp.name, "manifest_sha256": sha256_file(mp)})
+    lib = {"schema": LIBRARY_SCHEMA, "sessions": entries}
     (out / LIBRARY_NAME).write_bytes(_json_bytes(lib))
+
+
+def _load_library_index(lib: Path) -> dict[str, dict]:
+    if _is_symlink_or_junction(lib):
+        raise QorAtlasError(f"library directory {lib} must not be a symlink", EXIT_BAD_INPUT)
+    lib_path = lib / LIBRARY_NAME
+    if _is_symlink_or_junction(lib_path):
+        raise QorAtlasError(f"{lib_path} must not be a symlink", EXIT_BAD_INPUT)
+    if not lib_path.is_file():
+        raise QorAtlasError(f"no library index {lib_path}; run qoratlas index first", EXIT_BAD_INPUT)
+    doc = _parse_json_object(lib_path, label=LIBRARY_NAME)
+    if doc.get("schema") != LIBRARY_SCHEMA:
+        raise QorAtlasError(f"{lib_path}: unsupported library schema {doc.get('schema')!r}", EXIT_BAD_INPUT)
+    sessions = doc.get("sessions")
+    if not isinstance(sessions, list):
+        raise QorAtlasError(f"{lib_path}: sessions must be a list", EXIT_BAD_INPUT)
+    entries: dict[str, dict] = {}
+    for idx, entry in enumerate(sessions):
+        if not isinstance(entry, dict):
+            raise QorAtlasError(f"{lib_path}: sessions[{idx}] must be an object", EXIT_BAD_INPUT)
+        sid = validate_session_id(entry.get("session_id"), label=f"{LIBRARY_NAME}:sessions[{idx}].session_id")
+        manifest_name = _validate_basename(
+            entry.get("manifest"), label=f"{LIBRARY_NAME}:sessions[{idx}].manifest"
+        )
+        if manifest_name != f"{sid}.qoratlas.json":
+            raise QorAtlasError(
+                f"{lib_path}: unexpected manifest name {manifest_name!r} for session {sid!r}",
+                EXIT_BAD_INPUT,
+            )
+        msha = entry.get("manifest_sha256")
+        if not isinstance(msha, str) or not _SHA256_RE.fullmatch(msha):
+            raise QorAtlasError(f"{lib_path}: invalid manifest_sha256 for {sid}", EXIT_BAD_INPUT)
+        if sid in entries:
+            raise QorAtlasError(f"{lib_path}: duplicate session {sid}", EXIT_BAD_INPUT)
+        entries[sid] = entry
+    return entries
+
+
+def _validate_manifest(mp: Path, m: dict, session_id: str) -> None:
+    if m.get("schema") != INDEX_SCHEMA:
+        raise QorAtlasError(f"{mp}: unsupported index schema {m.get('schema')!r}", EXIT_BAD_INPUT)
+    if m.get("session_id") != session_id:
+        raise QorAtlasError(
+            f"{mp}: manifest session_id {m.get('session_id')!r} does not match {session_id!r}",
+            EXIT_BAD_INPUT,
+        )
+    src = m.get("source")
+    if not isinstance(src, dict):
+        raise QorAtlasError(f"{mp}: source must be an object", EXIT_BAD_INPUT)
+    if src.get("device_model") != EDGE_MODEL:
+        raise QorAtlasError(f"{mp}: unsupported source device_model {src.get('device_model')!r}", EXIT_BAD_INPUT)
+    src_sha = src.get("sha256")
+    if not isinstance(src_sha, str) or not _SHA256_RE.fullmatch(src_sha):
+        raise QorAtlasError(f"{mp}: invalid source sha256", EXIT_BAD_INPUT)
+
+    scale = m.get("canon_scale")
+    if not isinstance(scale, list) or len(scale) != len(CANON_SCALE):
+        raise QorAtlasError(f"{mp}: canon_scale must have {len(CANON_SCALE)} numbers", EXIT_BAD_INPUT)
+    for idx, val in enumerate(scale):
+        if _require_finite_number(val, f"{mp.name}:canon_scale[{idx}]") == 0.0:
+            raise QorAtlasError(f"{mp.name}:canon_scale[{idx}] must be non-zero", EXIT_BAD_INPUT)
+
+    segments = m.get("segments")
+    if not isinstance(segments, list) or not segments:
+        raise QorAtlasError(f"{mp}: segments must be a non-empty list", EXIT_BAD_INPUT)
+    for idx, seg in enumerate(segments):
+        if not isinstance(seg, dict):
+            raise QorAtlasError(f"{mp}: segments[{idx}] must be an object", EXIT_BAD_INPUT)
+        vals = {}
+        for key in _SEGMENT_INT_FIELDS:
+            if key not in seg:
+                raise QorAtlasError(f"{mp}: segments[{idx}] missing {key}", EXIT_BAD_INPUT)
+            vals[key] = _require_int_value(seg[key], f"{mp.name}:segments[{idx}].{key}")
+        if vals["sample_start"] < 0 or vals["n_samples"] <= 0:
+            raise QorAtlasError(f"{mp}: segments[{idx}] has invalid sample bounds", EXIT_BAD_INPUT)
+        if vals["row_start"] > vals["row_end"] or vals["t_start_us"] > vals["t_end_us"]:
+            raise QorAtlasError(f"{mp}: segments[{idx}] has inverted row or time bounds", EXIT_BAD_INPUT)
+
+    arrays = m.get("arrays")
+    if not isinstance(arrays, dict):
+        raise QorAtlasError(f"{mp}: arrays must be an object", EXIT_BAD_INPUT)
+    for kind in ARRAY_KINDS:
+        meta = arrays.get(kind)
+        if not isinstance(meta, dict):
+            raise QorAtlasError(f"{mp}: arrays.{kind} missing or invalid", EXIT_BAD_INPUT)
+        if meta.get("dtype") != EXPECTED_ARRAY_DTYPES[kind].str:
+            raise QorAtlasError(
+                f"{mp}: arrays.{kind}.dtype {meta.get('dtype')!r} does not match expected "
+                f"{EXPECTED_ARRAY_DTYPES[kind].str!r}",
+                EXIT_BAD_INPUT,
+            )
+        asha = meta.get("sha256")
+        if not isinstance(asha, str) or not _SHA256_RE.fullmatch(asha):
+            raise QorAtlasError(f"{mp}: arrays.{kind}.sha256 is invalid", EXIT_BAD_INPUT)
+        shape = meta.get("shape")
+        if not isinstance(shape, list) or not shape:
+            raise QorAtlasError(f"{mp}: arrays.{kind}.shape must be a non-empty list", EXIT_BAD_INPUT)
+        for dim_idx, dim in enumerate(shape):
+            dval = _require_int_value(dim, f"{mp.name}:arrays.{kind}.shape[{dim_idx}]")
+            if dval < 0:
+                raise QorAtlasError(f"{mp}: arrays.{kind}.shape[{dim_idx}] must be >= 0", EXIT_BAD_INPUT)
 
 
 class LoadedIndex:
@@ -246,32 +505,50 @@ class LoadedIndex:
 
 
 def load_index(library_dir, session_id: str) -> LoadedIndex:
+    session_id = validate_session_id(session_id)
     lib = Path(library_dir)
-    mp = lib / f"{session_id}.qoratlas.json"
+    entries = _load_library_index(lib)
+    entry = entries.get(session_id)
+    if entry is None:
+        raise QorAtlasError(f"no index for session {session_id} in {lib}; run qoratlas index first")
+    mp = _safe_library_child(lib, entry["manifest"], label="manifest")
     if not mp.is_file():
         raise QorAtlasError(f"no index for session {session_id} in {lib}; run qoratlas index first")
-    m = json.loads(mp.read_text(encoding="utf-8"))
-    if m.get("schema") != INDEX_SCHEMA:
-        raise QorAtlasError(f"{mp}: unsupported index schema {m.get('schema')!r}")
+    if sha256_file(mp) != entry["manifest_sha256"]:
+        raise QorAtlasError(f"{mp}: manifest SHA-256 does not match {LIBRARY_NAME}; rebuild the index")
+    m = _parse_json_object(mp, label=mp.name)
+    _validate_manifest(mp, m, session_id)
     loaded = {}
     for kind in ARRAY_KINDS:
         meta = m["arrays"][kind]
-        p = lib / meta["file"]
+        p = _safe_library_child(lib, meta.get("file"), label=f"arrays.{kind}.file")
         if not p.is_file():
             raise QorAtlasError(f"{mp}: missing array file {meta['file']}")
         if sha256_file(p) != meta["sha256"]:
             raise QorAtlasError(f"{p}: SHA-256 does not match the manifest; rebuild the index")
-        loaded[kind] = np.load(p, allow_pickle=False)
-        if list(loaded[kind].shape) != list(meta["shape"]):
+        try:
+            arr = np.load(p, allow_pickle=False)
+        except (ValueError, OSError, EOFError, TypeError) as e:
+            raise QorAtlasError(f"{p}: invalid array file ({e})", EXIT_BAD_INPUT) from e
+        if not isinstance(arr, np.ndarray):
+            raise QorAtlasError(f"{p}: expected a single numpy array", EXIT_BAD_INPUT)
+        if arr.dtype != EXPECTED_ARRAY_DTYPES[kind] or arr.dtype.str != meta["dtype"]:
+            raise QorAtlasError(f"{p}: array dtype {arr.dtype.str!r} does not match manifest", EXIT_BAD_INPUT)
+        if list(arr.shape) != list(meta["shape"]):
             raise QorAtlasError(f"{p}: shape does not match the manifest")
+        if kind in ("sig", "ctx") and not bool(np.all(np.isfinite(arr))):
+            raise QorAtlasError(f"{p}: array contains non-finite values", EXIT_BAD_INPUT)
+        loaded[kind] = arr
+    if loaded["sig"].ndim != 2 or loaded["sig"].shape[1] != 8:
+        raise QorAtlasError(f"{mp}: sig array must have shape (N, 8)", EXIT_BAD_INPUT)
+    n = loaded["sig"].shape[0]
+    if loaded["ctx"].shape != (n, 2) or loaded["btn"].shape != (n,) or loaded["t"].shape != (n,):
+        raise QorAtlasError(f"{mp}: array lengths are inconsistent across sig/ctx/btn/t", EXIT_BAD_INPUT)
+    for idx, seg in enumerate(m["segments"]):
+        if seg["sample_start"] + seg["n_samples"] > n:
+            raise QorAtlasError(f"{mp}: segments[{idx}] exceeds array length {n}", EXIT_BAD_INPUT)
     return LoadedIndex(m, loaded["sig"], loaded["ctx"], loaded["btn"], loaded["t"])
 
 
 def list_library(library_dir) -> list[str]:
-    lib = Path(library_dir)
-    ids = []
-    for mp in sorted(lib.glob("*.qoratlas.json")):
-        m = json.loads(mp.read_text(encoding="utf-8"))
-        if m.get("schema") == INDEX_SCHEMA:
-            ids.append(m["session_id"])
-    return ids
+    return sorted(_load_library_index(Path(library_dir)).keys())

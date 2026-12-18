@@ -219,3 +219,167 @@ def test_dtw_matches_bruteforce():
     b = rng.normal(size=(7, 3))
     assert sakoe_chiba_dtw(a, b, band=2) == pytest.approx(_brute_dtw(a, b, 2), rel=1e-9)
     assert sakoe_chiba_dtw(a, a, band=2) == pytest.approx(0.0)
+
+
+def _update_lib_entry_sha(lib: Path, session_id: str) -> None:
+    lib_path = lib / "qoratlas.library.json"
+    lib_doc = json.loads(lib_path.read_text(encoding="utf-8"))
+    for entry in lib_doc["sessions"]:
+        if entry["session_id"] == session_id:
+            entry["manifest_sha256"] = sha(lib / entry["manifest"])
+    lib_path.write_text(json.dumps(lib_doc, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+
+
+def _link_or_mock(monkeypatch_ctx, link: Path, target: Path, is_dir: bool) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=is_dir)
+    except OSError:
+        if is_dir:
+            shutil.copytree(target, link)
+        else:
+            shutil.copyfile(target, link)
+        real_is_symlink = Path.is_symlink
+
+        def spy_is_symlink(self):
+            if self == link:
+                return True
+            return real_is_symlink(self)
+
+        monkeypatch_ctx.setattr(Path, "is_symlink", spy_is_symlink)
+
+
+def test_eval_refuses_symlinked_spent_session_dir_and_timeline(tmp_path, monkeypatch):
+    root_a = tmp_path / "root_a"
+    write_session(root_a, "20261121-112923", seed=1)
+    unspent_a = write_session(root_a, "20261121-999999", seed=3)
+    out_a = tmp_path / "out_a"
+    with monkeypatch.context() as mp:
+        _link_or_mock(mp, root_a / "20261121-124027", unspent_a, is_dir=True)
+        assert run(["eval", "--sessions-root", str(root_a), "--out", str(out_a)]) == 6
+    assert not out_a.exists()
+
+    root_b = tmp_path / "root_b"
+    sess_b = root_b / "20261121-124027"
+    sess_b.mkdir(parents=True, exist_ok=True)
+    write_session(root_b, "20261121-112923", seed=2)
+    unspent_b = write_session(root_b, "20261121-999999", seed=4)
+    out_b = tmp_path / "out_b"
+    out_idx = tmp_path / "idx_b"
+    with monkeypatch.context() as mp:
+        _link_or_mock(
+            mp,
+            sess_b / "hand_timeline.v0.jsonl",
+            unspent_b / "hand_timeline.v0.jsonl",
+            is_dir=False,
+        )
+        assert run(["eval", "--sessions-root", str(root_b), "--out", str(out_b)]) == 6
+        assert run(["index", str(sess_b), "--out", str(out_idx)]) == 6
+    assert not out_b.exists()
+    assert not out_idx.exists()
+
+
+def test_eval_rejects_out_inside_session_before_mkdir(tmp_path):
+    root = tmp_path / "spent"
+    s0 = write_session(root, SPENT_SESSIONS[0], seed=1)
+    s1 = write_session(root, SPENT_SESSIONS[1], seed=2)
+    before_s0 = sorted(p.name for p in s0.iterdir())
+    before_s1 = sorted(p.name for p in s1.iterdir())
+    out = s0 / "evout"
+    assert run(["eval", "--sessions-root", str(root), "--out", str(out)]) == 2
+    assert not out.exists()
+    assert sorted(p.name for p in s0.iterdir()) == before_s0
+    assert sorted(p.name for p in s1.iterdir()) == before_s1
+
+
+def test_malformed_timeline_inputs_exit_2_cleanly(tmp_path, capsys):
+    header = json.dumps({
+        "type": "header", "schema": "qorcap-hand-timeline/v0", "device_model": "dualsense_edge",
+        "transport": "usb-hid", "analog_min_gap_us": 4000,
+        "clock_domain": "qorcap-engine-instant-us", "t_us": 0,
+    })
+    good_row = json.dumps({
+        "type": "in", "t_us": 300000, "lx": 128, "ly": 128, "rx": 128, "ry": 128,
+        "l2": 0, "r2": 0, "buttons": 0, "device_model": "dualsense_edge",
+    })
+    bad_lines = [
+        ("nan_stick", '{"type": "in", "t_us": 305000, "lx": NaN, "ly": 128, "rx": 128, "ry": 128, "l2": 0, "r2": 0, "buttons": 0}'),
+        ("inf_stick", '{"type": "in", "t_us": 305000, "lx": 128, "ly": Infinity, "rx": 128, "ry": 128, "l2": 0, "r2": 0, "buttons": 0}'),
+        ("str_stick", json.dumps({"type": "in", "t_us": 305000, "lx": 128, "ly": 128, "rx": "bad", "ry": 128, "l2": 0, "r2": 0, "buttons": 0})),
+        ("null_stick", json.dumps({"type": "in", "t_us": 305000, "lx": 128, "ly": 128, "rx": 128, "ry": None, "l2": 0, "r2": 0, "buttons": 0})),
+        ("non_object", "[1, 2, 3]"),
+    ]
+    capsys.readouterr()
+    for name, bad_line in bad_lines:
+        sess = tmp_path / "src" / name
+        sess.mkdir(parents=True, exist_ok=True)
+        (sess / "hand_timeline.v0.jsonl").write_text(
+            "\n".join([header, good_row, bad_line]) + "\n", encoding="utf-8", newline="\n"
+        )
+        out = tmp_path / "lib" / name
+        assert run(["index", str(sess), "--out", str(out)]) == 2
+        assert not out.exists()
+        assert "qoratlas:" in capsys.readouterr().err
+
+
+def test_malformed_manifest_object_npy_and_stride_nan_exit_2(tmp_path):
+    _, _, lib = build_lib(tmp_path)
+    assert run(["query", "--from", "sessA", "--at", "3.0", "--library", str(lib), "--stride", "nan"]) == 2
+    assert run(["query", "--from", "sessA", "--at", "3.0", "--library", str(lib), "--stride", "inf"]) == 2
+    assert run(["query", "--from", "sessA", "--at", "nan", "--library", str(lib)]) == 2
+    assert run(["inspect", "sessA", "--library", str(lib), "--at", "nan"]) == 2
+
+    # Object-dtype .npy with matching hashes must be refused cleanly on load.
+    sig_path = lib / "sessA.qoratlas.sig.npy"
+    np.save(sig_path, np.array(["obj"], dtype=object), allow_pickle=True)
+    m_path = lib / "sessA.qoratlas.json"
+    m = json.loads(m_path.read_text(encoding="utf-8"))
+    m["arrays"]["sig"]["sha256"] = sha(sig_path)
+    m_path.write_text(json.dumps(m, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+    _update_lib_entry_sha(lib, "sessA")
+    assert run(["inspect", "sessA", "--library", str(lib)]) == 2
+    assert run(["query", "--from", "sessA", "--at", "3.0", "--library", str(lib)]) == 2
+
+    # Incomplete manifest (missing arrays) and truncated JSON must exit 2 cleanly.
+    del m["arrays"]
+    m_path.write_text(json.dumps(m, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+    _update_lib_entry_sha(lib, "sessA")
+    assert run(["inspect", "sessA", "--library", str(lib)]) == 2
+
+    (lib / "sessB.qoratlas.json").write_text("{corrupt", encoding="utf-8", newline="\n")
+    assert run(["inspect", "sessB", "--library", str(lib)]) == 2
+
+
+def test_manifest_sha256_mismatch_rejected_on_query_and_inspect(tmp_path):
+    _, _, lib = build_lib(tmp_path)
+    mp = lib / "sessB.qoratlas.json"
+    m = json.loads(mp.read_text(encoding="utf-8"))
+    m["segments"][0]["row_start"] += 5
+    mp.write_text(json.dumps(m, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+    assert run(["inspect", "sessB", "--library", str(lib)]) == 2
+    assert run(["query", "--from", "sessA", "--at", "3.0", "--library", str(lib)]) == 2
+
+
+def test_path_traversal_blocked_in_session_ids_and_array_filenames(tmp_path, capsys):
+    _, _, lib = build_lib(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir(parents=True, exist_ok=True)
+    evil_npy = outside / "evil.npy"
+    shutil.copyfile(lib / "sessA.qoratlas.sig.npy", evil_npy)
+    shutil.copyfile(lib / "sessA.qoratlas.json", outside / "evil.qoratlas.json")
+
+    assert run(["inspect", "../outside/evil", "--library", str(lib)]) == 2
+    assert run(["query", "--from", "../outside/evil", "--at", "3.0", "--library", str(lib)]) == 2
+    assert run(["query", "--from", "sessA", "--at", "3.0", "--sessions", "../outside/evil", "--library", str(lib)]) == 2
+
+    mp = lib / "sessA.qoratlas.json"
+    m = json.loads(mp.read_text(encoding="utf-8"))
+    m["arrays"]["sig"]["file"] = "../outside/evil.npy"
+    m["arrays"]["sig"]["sha256"] = sha(evil_npy)
+    mp.write_text(json.dumps(m, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+    _update_lib_entry_sha(lib, "sessA")
+    capsys.readouterr()
+    assert run(["inspect", "sessA", "--library", str(lib)]) == 2
+    err = capsys.readouterr().err
+    assert "arrays.sig.file" in err
+    assert "plain filename" in err
+    assert run(["query", "--from", "sessA", "--at", "3.0", "--library", str(lib)]) == 2

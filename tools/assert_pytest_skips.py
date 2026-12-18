@@ -143,6 +143,7 @@ LINUX_FILES = (
     "sidecar/test_qorcap_rlr_stage_a.py",
     "sidecar/test_qorcap_engagement.py",
     "sidecar/test_qorcap_practice_challenge.py",
+    "sidecar/test_qortrio_vision_sidecar.py",
     "tools/s2s_bodycue/test_bodycue_core.py",
     "tools/s2s_bodycue/test_fusion_core.py",
     "tools/s2s_bodycue/test_pins.py",
@@ -226,6 +227,7 @@ WINDOWS_FILES = (
     "sidecar/test_qorcap_rlr_stage_a.py",
     "sidecar/test_qorcap_engagement.py",
     "sidecar/test_qorcap_practice_challenge.py",
+    "sidecar/test_qortrio_vision_sidecar.py",
     "tools/s2s_bodycue/test_bodycue_core.py",
     "tools/s2s_bodycue/test_fusion_core.py",
     "tools/s2s_bodycue/test_pins.py",
@@ -246,8 +248,9 @@ WINDOWS_FILES = (
 # Updated for sidecar/test_qorcap_cod_post_nov21.py (+9 tests -> 1448 / 1387), T-0052 N1 test (+1 -> 1449 / 1388), T-0055 shadow tests (+12 -> 1461 / 1400), and T-0056 play-style tests (+5 -> 1466 / 1405) after merging origin/main 0ba004e (#201). Re-collected with QORTIME pin 0204e6d.
 # Updated for T-0062 sidecar/test_qorcap_cod_blind_pack.py (+11 tests on both suites): 1477 / 1416.
 # Updated for tools/qoratlas/tests/test_qoratlas.py (+12 tests on both suites): 1489 / 1428.
-LINUX_MIN_COLLECTED = 1489
-WINDOWS_MIN_COLLECTED = 1428
+# Pinned sidecar/test_qortrio_vision_sidecar.py (+6) and QorAtlas T-0218 tests (+6) + synced floor: 1505 / 1444.
+LINUX_MIN_COLLECTED = 1505
+WINDOWS_MIN_COLLECTED = 1444
 
 # Absent from both sidecar suites. A reason is required; whitespace does not count.
 EXCLUDED_TEST_FILES = {

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 
 import numpy as np
 
@@ -38,15 +39,15 @@ class QuerySpec:
             raise QorAtlasError(f"--prefilter must be one of {', '.join(PREFILTERS)}")
         if self.button is not None and self.button.lower() not in BUTTON_BITS:
             raise QorAtlasError(f"unknown button {self.button!r}; known: {', '.join(BUTTON_BITS)}")
-        if not (MIN_WINDOW_S - 1e-9 <= self.window_s <= MAX_WINDOW_S + 1e-9):
+        if not math.isfinite(self.window_s) or not (MIN_WINDOW_S - 1e-9 <= self.window_s <= MAX_WINDOW_S + 1e-9):
             raise QorAtlasError(f"--window must be between {MIN_WINDOW_S} and {MAX_WINDOW_S} s")
-        if self.stride_s <= 0:
-            raise QorAtlasError("--stride must be > 0")
+        if not math.isfinite(self.stride_s) or self.stride_s <= 0:
+            raise QorAtlasError("--stride must be a finite number > 0")
         if self.scope not in ("cross", "within", "all"):
             raise QorAtlasError("--scope must be cross, within or all")
         if self.rerank not in ("dtw", "none"):
             raise QorAtlasError("--rerank must be dtw or none")
-        if self.top < 1:
+        if isinstance(self.top, bool) or not isinstance(self.top, int) or self.top < 1:
             raise QorAtlasError("--top must be >= 1")
 
 
@@ -56,6 +57,10 @@ def extract_query(idx, anchor_s: float, window_s: float):
     Mirrors the pilot: the anchor maps to the nearest grid sample, and the window
     starts pre samples before it. The whole window must lie in one active segment.
     """
+    if not math.isfinite(anchor_s):
+        raise QorAtlasError("--at must be a finite number")
+    if not math.isfinite(window_s) or not (MIN_WINDOW_S - 1e-9 <= window_s <= MAX_WINDOW_S + 1e-9):
+        raise QorAtlasError(f"--window must be between {MIN_WINDOW_S} and {MAX_WINDOW_S} s")
     win = window_len(window_s)
     pre = pre_samples(window_s)
     post = win - pre

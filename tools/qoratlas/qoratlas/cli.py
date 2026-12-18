@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -13,7 +14,10 @@ from .core import BUTTON_BITS, low_motion_flags
 from .errors import EXIT_BAD_INPUT, QorAtlasError
 from .evaluate import SPENT_SESSIONS, canonical_bytes, guard_sessions, run_eval
 from .search import PREFILTERS, QuerySpec, extract_query, run_query
-from .store import index_session, list_library, load_index, resolve_timeline, sha256_file
+from .store import (
+    index_session, list_library, load_index, resolve_timeline, sha256_file,
+    validate_session_id,
+)
 
 QUERY_NOTE = "Similar stick motion between recorded moments. A search result, not a judgement about play."
 
@@ -70,12 +74,19 @@ def _cmd_index(a):
 
 
 def _cmd_query(a):
+    if not math.isfinite(a.at):
+        raise QorAtlasError("--at must be a finite number", EXIT_BAD_INPUT)
+    source_id = validate_session_id(a.source, "--from")
     spec = QuerySpec(axes=a.axes, prefilter=a.prefilter, button=a.button, window_s=a.window,
                      stride_s=a.stride, scope=a.scope, rerank=a.rerank, top=a.top,
                      include_low_motion=a.include_low_motion)
     spec.validate()
-    src = load_index(a.library, a.source)
-    ids = [s.strip() for s in a.sessions.split(",")] if a.sessions else list_library(a.library)
+    src = load_index(a.library, source_id)
+    ids = (
+        [validate_session_id(s.strip(), "--sessions") for s in a.sessions.split(",")]
+        if a.sessions
+        else list_library(a.library)
+    )
     targets = [load_index(a.library, s) for s in ids]
     res = run_query(src, a.at, targets, spec)
     qid = hashlib.sha256(json.dumps({"s": a.source, "t": a.at, "axes": a.axes, "pf": a.prefilter,
@@ -120,7 +131,10 @@ def _cmd_query(a):
 
 
 def _cmd_inspect(a):
-    idx = load_index(a.library, a.session_id)
+    session_id = validate_session_id(a.session_id, "session_id")
+    if a.at is not None and not math.isfinite(a.at):
+        raise QorAtlasError("--at must be a finite number", EXIT_BAD_INPUT)
+    idx = load_index(a.library, session_id)
     m = idx.manifest
     out = {
         "session_id": idx.session_id,

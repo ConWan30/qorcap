@@ -17,9 +17,9 @@ from .core import (
     DTW_BAND, DTW_DOWNSAMPLE, DTW_TOP_K, FS, HIT_TOL_S, NMS_RADIUS_S, SELF_EXCL_S,
     sakoe_chiba_dtw,
 )
-from .errors import EXIT_SEALED_SESSION, QorAtlasError
+from .errors import EXIT_BAD_INPUT, EXIT_SEALED_SESSION, QorAtlasError
 from .search import QuerySpec, candidate_windows, extract_query, run_query
-from .store import index_session, load_index, resolve_timeline, sha256_file
+from .store import _inside, index_session, load_index, resolve_timeline, sha256_file
 
 SPENT_SESSIONS = ("20261121-124027", "20261121-112923")
 CATEGORIES = [
@@ -226,11 +226,19 @@ def run_eval(sessions_root, out_dir, sessions=None) -> dict:
 
     srcs = {}
     for sid in SPENT_SESSIONS:
-        srcs[sid] = resolve_timeline(root / sid)
-    sha_before = {sid: sha256_file(p) for sid, p in srcs.items()}
+        srcs[sid] = resolve_timeline(root / sid, expected_root=root, expected_session_id=sid)
 
     out = Path(out_dir)
     lib = out / "library"
+    for sid in SPENT_SESSIONS:
+        session_dir = srcs[sid].parent
+        if _inside(out, session_dir) or _inside(lib, session_dir):
+            raise QorAtlasError(
+                f"--out {out} is inside session folder {session_dir}; write eval outputs to a separate folder",
+                EXIT_BAD_INPUT,
+            )
+
+    sha_before = {sid: sha256_file(p) for sid, p in srcs.items()}
     lib.mkdir(parents=True, exist_ok=True)
     build_ms = {}
     for sid in SPENT_SESSIONS:
